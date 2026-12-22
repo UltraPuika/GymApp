@@ -181,3 +181,39 @@ table.hist.fit td, table.hist.fit th { padding: 5px 3px; }
 .bw-row input { width: 90px; text-align: center; font-family: Consolas, monospace; font-weight: 700; }
 .pool { display: flex; flex-wrap: wrap; gap: 6px; padding: 2px 0 6px 64px; }
 .pool-btn { margin-left: 64px; align-self: flex-start; }
+tr.blk-row td { color: var(--t2); font-weight: 600; padding-top: 8px; }
+/* Variations (paused, pin, band, …) on sets and split items */
+.mods { font-size: 11px; color: var(--t2); font-weight: 400; font-family: inherit; }
+span.mods { margin-left: 2px; }
+.varbtn { max-width: 96px; white-space: normal; line-height: 1.2; }
+.varbtn.on { color: var(--lime); border-color: var(--pb); }
+tr.var-pick td { padding-bottom: 8px; }
+.tags span.sec { background: none; border: 1px solid var(--sx); }
+.f-label { font-size: 11px; color: var(--t2); }
+.fchip .ic { width: 12px; height: 12px; vertical-align: -1px; }
+/* Cycle builder template editor */
+.steps button:disabled { opacity: .4; }
+.twk { border-top: 1px solid var(--sx); padding-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+.tg-row { display: flex; align-items: center; gap: 4px; }
+.tg-row input { width: 40px; padding: 7px 2px; text-align: center; font-family: Consolas, monospace; font-weight: 700; font-size: 14px; flex-shrink: 0; }
+.tg-row input.l-in { width: 50px; }
+.tg-row .u { font-size: 11px; min-width: 22px; }
+.tg-row .varbtn { margin-left: auto; max-width: 84px; }
+.tg-row .icon { padding: 4px; }
+.kindbtn { background: var(--sx); border: 0; color: var(--t2); border-radius: 8px; padding: 6px 4px; font-size: 11px; width: 58px; flex-shrink: 0; }
+.tg-vars { gap: 6px; padding-left: 62px; }
+.gform { border: 1px solid var(--pb); border-radius: 12px; padding: 10px; gap: 8px; }
+.wline { min-height: 30px; display: flex; align-items: center; gap: 2px; flex-wrap: wrap; }
+label.f.one-f { flex: 0 1 96px; }
+.vbox { gap: 8px; }
+.vline { border: 1px solid var(--sx); border-radius: 10px; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+.vline.off b { color: var(--t2); text-decoration: line-through; }
+.fchip:disabled { opacity: .4; }
+.bvars { display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px solid var(--sx); border-radius: 10px; }
+.bv-name { font-size: 12px; font-weight: 600; width: 62px; }
+.tg-mods { margin-left: auto; font-size: 11px; color: var(--lime); max-width: 70px; line-height: 1.2; text-align: right; }
+.vblock { gap: 6px; }
+.sgn { display: flex; gap: 4px; align-items: stretch; }
+.sgn input { flex: 1; min-width: 0; }
+button.sign { background: var(--sx); border: 1px solid var(--o); color: var(--t); border-radius: 10px; min-width: 36px; font-size: 16px; font-weight: 700; padding: 0 6px; flex-shrink: 0; }
+.tg-row button.sign { min-width: 26px; height: 32px; border-radius: 8px; font-size: 14px; padding: 0; }

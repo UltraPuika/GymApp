@@ -2,7 +2,7 @@
 // Inside the Android app data goes to its SQLite database (AndroidDb bridge); in a browser to localStorage.
 const storage = window.AndroidDb ?? localStorage;
 const STORE = "gymlog-db";
-const SCHEMA = 6;
+const SCHEMA = 7;
 ["ironlog-v1", "ironlog-v2"].forEach((k) => storage.removeItem(k));
 // Keep data saved under the app's former name.
 if (!storage.getItem(STORE) && storage.getItem("ironlog-db")) storage.setItem(STORE, storage.getItem("ironlog-db"));
@@ -46,9 +46,16 @@ const MIGRATIONS = {
       if (wk?.test) l.plan[l.plan.length - 1] = testWeek(l.lift, wk.sets.at(-1).w, d.exercises.find((e) => e.name === l.lift)?.bw ? BW_FACTOR * kg : 0);
     }));
   },
-  6: (d) => {
-    d.skippedDays = [];
-    d.blocks.forEach((b) => { b.weekOffsets = []; });
+  // Several muscle groups per exercise (first = primary) and per-exercise variations (paused, pin, band, …).
+  6: (d) => d.exercises.forEach((e) => {
+    e.muscles ??= [e.muscle, ...(SECONDARY_MUSCLES[e.name] ?? [])].filter(Boolean);
+    e.variations ??= [...(DEFAULT_VARIATIONS[e.name] ?? [])];
+  }),
+  7: (d) => {
+    // The alternate v6 saved weekly skips instead of exercise variations.
+    if (d.skippedDays) MIGRATIONS[6](d);
+    d.skippedDays ??= [];
+    d.blocks.forEach((b) => { b.weekOffsets ??= []; });
   },
 };
 function migrate(d) {
@@ -128,14 +135,35 @@ function liftSessions(b, i, date) {
   }
   return dates.size;
 }
+function trainingWeeks(b, i) {
+  const entries = b.lifts.filter((l) => l.lift === b.lifts[i].lift);
+  return Array.from({ length: b.weeks }, (_, k) => k + 1).filter((wk) => entries.some((l) => l.plan[wk - 1]?.sets.length));
+}
 function liftWeek(b, i, date = today()) {
   if (date < b.start) return 0;
-  return Math.max(1, 1 + liftSessions(b, i, date) + (b.weekOffsets[i] ?? 0));
+  const index = Math.max(0, liftSessions(b, i, date) + (b.weekOffsets[i] ?? 0));
+  return trainingWeeks(b, i)[index] ?? b.weeks + 1;
 }
-function setLiftWeek(i, week) {
+function setLiftWeek(i, index) {
   const b = activeBlock();
-  b.weekOffsets[i] = week - 1 - liftSessions(b, i, today());
+  const offset = index - liftSessions(b, i, today());
+  b.lifts.forEach((l, j) => { if (l.lift === b.lifts[i].lift) b.weekOffsets[j] = offset; });
   save(); render();
+}
+const nBlocks = (b) => b.blocks || 1;
+/** "block 2/4 · week 3/6" for a multi-block cycle, "week 3/6" otherwise; weeks past the blocks are the test week. */
+function cyclePos(b, wk) {
+  if (b.blockLens) {
+    const lens = b.blockLens;
+    let k = 0, w = wk;
+    while (k < lens.length && w > lens[k]) w -= lens[k++];
+    if (k >= lens.length) return hasTest(b) && wk === b.weeks ? "test week" : `week ${wk}/${b.weeks}`;
+    return lens.length === 1 ? `week ${w}/${lens[0]}` : `block ${k + 1}/${lens.length} · week ${w}/${lens[k]}`;
+  }
+  const per = b.blockWeeks || b.weeks, nb = nBlocks(b);
+  if (wk > nb * per) return "test week";
+  if (nb === 1) return `week ${wk}/${b.weeks}`;
+  return `block ${Math.ceil(wk / per)}/${nb} · week ${((wk - 1) % per) + 1}/${per}`;
 }
 
 /** "3-4x" → 3, "0-2x" → 2, "4" → 4. */
@@ -181,6 +209,7 @@ const logType = (name) => { const e = exByName(name); return { measure: e?.measu
 /** Session progress number: e1RM for loaded reps, max reps for bodyweight, longest hold for static work. */
 function sessionBest(entries, name, date) {
   const { measure, load } = logType(name);
+  entries = entries.filter(isStd); // variation sets (paused, pins, chains…) are not standard PRs
   if (measure === "time") return Math.max(0, ...entries.map((e) => e.t || 0)) || null;
   if (load === "bw") return Math.max(0, ...entries.map((e) => e.reps || 0)) || null;
   return bestE1(entries.filter((e) => !e.band), name, date); // band-assisted sets aren't comparable
@@ -200,8 +229,8 @@ function groupSets(entries) {
   const out = [];
   entries.forEach((e) => {
     const last = out.at(-1);
-    if (last && last.reps === e.reps && last.w === e.w && (last.t ?? null) === (e.t ?? null) && (last.band ?? null) === (e.band ?? null)) last.n += e.n || 1;
-    else out.push({ n: e.n || 1, reps: e.reps, w: e.w, t: e.t ?? null, band: e.band ?? null });
+    if (last && last.reps === e.reps && last.w === e.w && (last.t ?? null) === (e.t ?? null) && (last.band ?? null) === (e.band ?? null) && modText(last.mods) === modText(e.mods)) last.n += e.n || 1;
+    else out.push({ n: e.n || 1, reps: e.reps, w: e.w, t: e.t ?? null, band: e.band ?? null, mods: e.mods?.length ? e.mods : null });
   });
   return out;
 }
@@ -209,7 +238,7 @@ function groupSets(entries) {
 const setText = (g) => {
   const body = g.t != null ? fmtHold(g.t) : String(g.reps);
   const load = g.w ? (g.t != null ? ` @${fmt(g.w)}` : `x${fmt(g.w)}`) : "";
-  return `${g.n > 1 ? g.n + "x" : ""}${body}${load}${g.band ? bandDot(g.band) : ""}`;
+  return `${g.n > 1 ? g.n + "x" : ""}${body}${load}${g.band ? bandDot(g.band) : ""}${modTag(g.mods)}`;
 };
 const fmtHold = (s) => (s < 60 ? `${s}s` : fmtDur(s));
 const bandOf = (name) => db.bands.find((b) => b.name === name);
@@ -217,105 +246,273 @@ const bandDot = (name) => { const b = bandOf(name); return b ? `<i class="band" 
 /** Band cycle for a set: none → lightest → … → strongest → none. */
 const nextBand = (cur) => { const order = ["", ...db.bands.map((b) => b.name)]; return order[(order.indexOf(cur || "") + 1) % order.length]; };
 
+// ----- Variations: per-set modifiers of an exercise (paused, pin, tempo, band, chain…), freely combined -----
+const variationsOf = (name) => exByName(name)?.variations ?? [];
+/** A standard set has no variation; only standard sets count towards PRs, e1RM and test targets. */
+const isStd = (x) => !x?.mods?.length;
+const modText = (mods) => (mods?.length ? mods.join(" + ") : "");
+/** Best e1RM logged for exactly this variation combination (null when never done). */
+function variantE1(lift, mods) {
+  const key = modText(mods), sets = allHistory().filter((h) => h.lift === lift && h.reps > 0 && h.w != null && !isStd(h) && modText(h.mods) === key);
+  return sets.length ? Math.max(...sets.map((h) => Rpe.oneRm(h.w, h.reps, 10, bwOf(lift, h.date)))) : null;
+}
+/** "Squat", or "Squat · Band + Pin" for a cycle entry with its own variation progression. */
+const cfgName = (c) => (c.variant?.length ? `${c.lift} · ${modText(c.variant)}` : c.lift);
+const modTag = (mods) => (mods?.length ? ` <span class="mods">${esc(modText(mods))}</span>` : "");
+/** Toggles a variation in a set's list, kept in the exercise's own variation order. */
+function toggled(list, v, name) {
+  const order = variationsOf(name), at = (x) => (order.includes(x) ? order.indexOf(x) : 999);
+  const set = new Set(list ?? []);
+  set.has(v) ? set.delete(v) : set.add(v);
+  return [...set].sort((a, b) => at(a) - at(b));
+}
+/** Variation picker under a logging row. src: "m" = the session editor, "w:i" = workout item i. */
+const rowsFor = (src) => (src === "m" ? ui.modal.rows : db.workout.items[+src.slice(2)].rows);
+const nameFor = (src) => (src === "m" ? ui.modal.lift : db.workout.items[+src.slice(2)].exercise);
+const rerender = (src) => (src === "m" ? renderModal() : render());
+function openRowMods(src, j) { const k = `${src}:${j}`; ui.modRow = ui.modRow === k ? null : k; rerender(src); }
+function toggleRowMod(src, j, v) {
+  const r = rowsFor(src)[j];
+  r.mods = toggled(r.mods, v, nameFor(src));
+  if (src !== "m") save();
+  rerender(src);
+}
+
 /** A row from the logging table → a log entry (null when empty). */
 function rowToLog(r, name) {
   const { measure, load } = logType(name);
   const t = measure === "time" ? parseDur(r.t) : null, reps = measure === "time" ? null : parseInt(r.reps);
   if (!(t > 0 || reps > 0)) return null;
-  return { kind: r.kind || "Set", n: 1, reps, t, w: load === "bw" ? 0 : num(r.w) ?? 0, band: load === "kg" ? null : r.band || null };
+  return { kind: r.kind || "Set", n: 1, reps, t, w: load === "bw" ? 0 : num(r.w) ?? 0, band: load === "kg" ? null : r.band || null, ...(r.mods?.length ? { mods: [...r.mods] } : {}) };
 }
-/** Editable set table shared by the workout and the history editor. on(j, field) returns the oninput JS. */
-function setsTable(name, rows, on, onBand, extraCell, rowCls = () => "") {
+/**
+ * Editable set table shared by the workout and the history editor. on(j, field) returns the oninput JS.
+ * src (see rowsFor) adds a variation column when the exercise has variations.
+ */
+function setsTable(name, rows, on, onBand, extraCell, rowCls = () => "", src = null) {
   const { measure, load } = logType(name);
-  return `<table class="log"><tr><th>Set</th><th>${measure === "time" ? "Sec" : "Reps"}</th>${load === "bw" ? "" : `<th></th><th>${load === "bw+" ? "+kg" : "kg"}</th>`}${load === "kg" ? "" : "<th>Band</th>"}<th></th></tr>
+  const vars = variationsOf(name), hasVar = !!src && (vars.length > 0 || rows.some((r) => r.mods?.length));
+  const cols = 3 + (load === "bw" ? 0 : 2) + (load === "kg" ? 0 : 1) + (hasVar ? 1 : 0);
+  const varCell = (r, j) => (hasVar ? `<td><button class="bandbtn varbtn ${r.mods?.length ? "on" : ""}" onclick="openRowMods(${q(src)},${j})">${r.mods?.length ? esc(modText(r.mods)) : "std"}</button></td>` : "");
+  const varRow = (r, j) => (hasVar && ui.modRow === `${src}:${j}` ? `<tr class="var-pick"><td></td><td colspan="${cols - 1}"><div class="row wrap" style="gap:6px">
+      ${[...vars, ...(r.mods ?? []).filter((v) => !vars.includes(v))].map((v) => `<button class="fchip ${r.mods?.includes(v) ? "sel" : ""}" onclick="toggleRowMod(${q(src)},${j},${q(v)})">${esc(v)}</button>`).join("")}
+      <button class="fchip" onclick="openRowMods(${q(src)},${j})">${ic("check")}</button></div></td></tr>` : "");
+  return `<table class="log"><tr><th>Set</th><th>${measure === "time" ? "Sec" : "Reps"}</th>${load === "bw" ? "" : `<th></th><th>${load === "bw+" ? "+kg" : "kg"}</th>`}${load === "kg" ? "" : "<th>Band</th>"}${hasVar ? "<th>Variation</th>" : ""}<th></th></tr>
     ${rows.map((r, j) => `<tr class="${rowCls(r)}"><td class="setno">${j + 1}</td>
       <td>${measure === "time" ? `<input inputmode="numeric" placeholder="sec" value="${esc(r.t ?? "")}" oninput="${on(j, "t")}">`
         : `<input inputmode="numeric" value="${esc(r.reps ?? "")}" oninput="${on(j, "reps")}">`}</td>
       ${load === "bw" ? "" : `<td class="muted">${measure === "time" ? "@" : "×"}</td><td><input inputmode="decimal" value="${esc(r.w ?? "")}" oninput="${on(j, "w")}"></td>`}
       ${load === "kg" ? "" : `<td><button class="bandbtn" onclick="${onBand(j)}">${r.band ? `${bandDot(r.band)}${esc(r.band)}` : "none"}</button></td>`}
-      <td>${extraCell(r, j)}</td></tr>`).join("")}
+      ${varCell(r, j)}<td>${extraCell(r, j)}</td></tr>${varRow(r, j)}`).join("")}
   </table>`;
 }
 
-// ================= Block generation =================
+// ================= Cycle templates =================
+/**
+ * A cycle is built in three steps: ① a weekly scheme generates a template, ② the template is edited freely,
+ * ③ each exercise's weights are checked. One template is shared by every exercise unless an exercise is customized
+ * (it then gets its own copy).
+ * Template: { method, test, blocks: [{ model: "tb" | "drop", weeks: [{ groups: [{ kind, sets, reps, load, mods }] }] }] }
+ * method "rpe": load is the RPE · "pct": % of 1RM · "kg": kg added to the exercise's start kg.
+ * Every group uses the 1RM (or start kg) of its own variation, so variation sets get their own weights.
+ */
 const lerp = (a, b, i, n) => (n <= 1 ? a : a + ((b - a) * i) / (n - 1));
-
-/** Raw load for a week by the chosen method (before equal-step smoothing). */
-function rawLoad(cfg, part, reps, i, n, bw) {
-  const one = num(cfg.oneRm) ?? 0;
-  if (cfg.method === "rpe") {
-    const rpe = lerp(num(cfg[`rpe${part}0`]), num(cfg[`rpe${part}1`]), i, n);
-    return (one + bw) * (Rpe.pct(reps, rpe) ?? 0) - bw;
-  }
-  if (cfg.method === "pct") return ((one + bw) * lerp(num(cfg[`pct${part}0`]), num(cfg[`pct${part}1`]), i, n)) / 100 - bw;
-  return num(cfg[`kg${part}0`]) + i * (num(cfg.kgStep) || 0);
-}
+/** Share of bodyweight moved counts as load for bodyweight lifts: (0.9·BW + kg). */
+const liftBw = (cfg) => (exByName(cfg.lift)?.bw ? BW_FACTOR * (num(cfg.bw) ?? bwAt()) : 0);
+const shareOf = (cfg, w) => { const one = num(cfg.oneRm) ?? 0, bw = liftBw(cfg); return one + bw > 0 ? (w + bw) / (one + bw) : 0; };
+const e1Of = (lift) => sessionsOf(lift).find((s) => s.e1)?.e1 ?? 100;
+const METHODS = { rpe: ["RPE", "@", "RPE"], pct: ["% of 1RM", "@", "%"], kg: ["Weight", "+", "kg"] };
+const KINDS = [["TOP", "Top"], ["Back-off", "Back-off"], ["Set", "Set"], ["Extra", "Extra"]];
+const kindLabel = (k) => KINDS.find(([v]) => v === k)?.[1] ?? k;
 
 /**
- * Equal weekly jump J (multiple of 2.5 kg) from S = round(week-1 load) towards the limit L = last-week load:
- * J = round2.5((L − S) / (N − 1)), lowered until the last week overshoots L by less than one jump (S + (N−1)J − L < J).
- * The smallest jump is one 2.5 kg step, so a rising plan never turns flat.
+ * RPE / % of one week from the step-① range, which covers the whole cycle: block k starts "load / block" × k above
+ * the cycle start, and every block spans the same amount, so the last block ends exactly at the cycle end.
+ * E.g. 7 → 9 with +0.5 / block over 3 blocks: 7 → 8 · 7.5 → 8.5 · 8 → 9. Blocks added later continue the pattern.
  */
-function equalSteps(cfg, part, repsByWeek, n, bw) {
-  const first = r25(rawLoad(cfg, part, repsByWeek[0], 0, n, bw));
-  if (n === 1) return [first];
-  const limit = rawLoad(cfg, part, repsByWeek[n - 1], n - 1, n, bw);
-  let jump = r25((limit - first) / (n - 1));
-  while (jump > STEP && first + (n - 1) * jump - limit >= jump) jump -= STEP;
-  return repsByWeek.map((_, i) => first + i * jump);
+function cycleLoad(g, method, part, k, i, n) {
+  const a = num(g.def[`${method}${part}0`]) ?? 0, z = num(g.def[`${method}${part}1`]) ?? 0, step = num(g.cLd) ?? 0;
+  const nb = Math.max(1, parseInt(g.blocks) || 1), span = z - a - (nb - 1) * step;
+  return lerp(a + k * step, a + k * step + span, i, n);
 }
-
-function generateLift(cfg, n) {
-  if (!(n > 0)) return [];
-  const bw = exByName(cfg.lift)?.bw ? BW_FACTOR * (num(cfg.bw) ?? bwAt()) : 0;
-  const repsT = Array.from({ length: n }, (_, i) => Math.max(1, Math.round(lerp(num(cfg.topR0), num(cfg.topR1), i, n))));
-  const over = cfg.over || {};
-  const wT = equalSteps(cfg, "T", repsT, n, bw).map((w, i) => over[`T${i}`] ?? w);
-  if (cfg.model === "drop") {
-    const sets = Math.max(1, parseInt(cfg.sets) || 1);
-    return repsT.map((reps, i) => ({ sets: Array.from({ length: sets }, (_, k) => ({ kind: k === 0 ? "TOP" : "Back-off", n: 1, reps, w: wT[i] })) }));
-  }
-  const repsB = Array.from({ length: n }, (_, i) => Math.max(1, Math.round(lerp(num(cfg.boR0), num(cfg.boR1), i, n))));
-  const wB = equalSteps(cfg, "B", repsB, n, bw).map((w, i) => over[`B${i}`] ?? w);
-  const boSets = Math.max(0, parseInt(cfg.boSets) || 0);
-  return repsT.map((reps, i) => ({ sets: [{ kind: "TOP", n: 1, reps, w: wT[i] }, ...Array.from({ length: boSets }, () => ({ kind: "Back-off", n: 1, reps: repsB[i], w: wB[i] }))] }));
-}
-
-function defaultCfg(lift, model = "tb") {
-  const e1 = sessionsOf(lift).find((s) => s.e1)?.e1 ?? 100;
-  return {
-    lift, model, method: "rpe", oneRm: fmt(r25(e1)), bw: fmt(bwAt()),
-    topR0: model === "drop" ? "6" : "3", topR1: "1", boR0: "5", boR1: "3", boSets: "2", sets: "3",
-    rpeT0: "8", rpeT1: "9.5", rpeB0: "7", rpeB1: "8.5",
-    pctT0: model === "drop" ? "75" : "85", pctT1: "92.5", pctB0: "72.5", pctB1: "82.5",
-    kgT0: fmt(r25(e1 * (model === "drop" ? 0.75 : 0.85))), kgB0: fmt(r25(e1 * 0.72)), kgStep: "2.5",
+/** One block of the template from the step-① scheme; k = block index (0-based), n = weeks. */
+function genBlock(g, k, model = g.def.model, n = Math.max(1, parseInt(g.weeks) || 1), method = g.def.method) {
+  const d = g.def, cl = (num(g.cLd) ?? 0) * k;
+  const r0 = num(g.cR0) ?? 5, rd = num(d.rDw) ?? 0, rk = num(g.cRd) ?? 0;
+  const b0 = num(g.bR0) ?? r0, bd = num(d.bDw) ?? rd, bk = num(g.bRd) ?? rk;
+  const reps = (a, step, blk, i) => Math.max(1, Math.round(a + k * blk + i * step));
+  const load = (part, i) => {
+    if (method === "kg") return (num(d.kgStep) || 0) * i + cl + (part === "B" ? num(d.boKg) ?? 0 : 0);
+    const v = cycleLoad(g, method, part, k, i, n);
+    return method === "rpe" ? Math.min(10, v) : v;
   };
+  const boSets = Math.max(0, parseInt(d.boSets) || 0);
+  return {
+    model, weeks: Array.from({ length: n }, (_, i) => ({
+      groups: model === "drop"
+        ? [{ kind: "Set", sets: Math.max(1, parseInt(d.sets) || 1), reps: reps(r0, rd, rk, i), load: load("T", i), mods: [] }]
+        : [{ kind: "TOP", sets: 1, reps: reps(r0, rd, rk, i), load: load("T", i), mods: [] },
+          ...(boSets ? [{ kind: "Back-off", sets: boSets, reps: reps(b0, bd, bk, i), load: load("B", i), mods: [] }] : [])],
+    })),
+  };
+}
+function generateTemplate(g) {
+  return { method: g.def.method, test: !!g.test, blocks: Array.from({ length: Math.max(1, parseInt(g.blocks) || 1) }, (_, k) => genBlock(g, k)) };
+}
+
+/** 1RM (start kg for the kg method) an exercise uses for a variation: its own value, else best logged, else standard. */
+function oneFor(t, L, mods) {
+  const key = modText(mods), map = (t.method === "kg" ? L.start : L.one) ?? {};
+  const own = num(map[key]);
+  if (own != null) return own;
+  if (key && t.method !== "kg") { const v = variantE1(L.lift, mods); if (v) return r25(v); }
+  return num(map[""]) ?? 0;
+}
+/** Groups with a variation the exercise doesn't have are skipped for that exercise. */
+const liftOk = (L, g) => !g.mods?.length || g.mods.every((v) => variationsOf(L.lift).includes(v));
+function rawGroup(t, L, g) {
+  const one = oneFor(t, L, g.mods), bw = liftBw(L), load = num(g.load) ?? 0;
+  if (t.method === "kg") return one + load;
+  if (t.method === "pct") return ((one + bw) * load) / 100 - bw;
+  return (one + bw) * (Rpe.pct(Math.min(12, Math.max(1, parseInt(g.reps) || 1)), load) ?? 0) - bw;
+}
+/**
+ * Equal jumps for one line: weight = start + block·B + week·J, with J (weekly) and B (block to block) whole weight
+ * steps — always equal. Hard limit: no week above its cap (its own planned load + 1% of 1RM).
+ * Bigger jumps are preferred: any jumps whose furthest-under week is at most one weight step further under than
+ * the best possible count as good, and among those the biggest weekly jump wins (then the biggest block jump, then
+ * the closest block-end weeks). So a planned rise between two weight steps is rounded up, and the first weeks land
+ * under their planned load rather than the line staying flat.
+ * pts: [{ k: block within the run, i: week within the block, target: planned kg, cap }] — weeks may be missing.
+ */
+function fitLine(pts) {
+  const byK = {};
+  pts.forEach((p) => (byK[p.k] ||= []).push(p));
+  const ks = Object.keys(byK).map(Number).sort((a, b) => a - b);
+  const slopeOf = (ps) => { const a = ps.reduce((m, p) => (p.i < m.i ? p : m)), z = ps.reduce((m, p) => (p.i > m.i ? p : m)); return z.i > a.i ? (z.target - a.target) / (z.i - a.i) : null; };
+  const slopes = ks.map((k) => slopeOf(byK[k])).filter((v) => v != null);
+  const avg = slopes.length ? slopes.reduce((a, v) => a + v, 0) / slopes.length : 0;
+  const icept = ks.map((k) => byK[k].reduce((a, p) => a + p.target - p.i * avg, 0) / byK[k].length);
+  const bsteps = ks.slice(1).map((k, j) => (icept[j + 1] - icept[j]) / (k - ks[j]));
+  const range = (vals) => {
+    if (!vals.length) return [0];
+    const lo = Math.floor(Math.min(...vals) / STEP) - 2, hi = Math.ceil(Math.max(...vals) / STEP) + 2;
+    return Array.from({ length: hi - lo + 1 }, (_, j) => (lo + j) * STEP);
+  };
+  const ends = ks.map((k) => byK[k].reduce((m, p) => (p.i > m.i ? p : m)));
+  const cands = [];
+  for (const J of range(slopes)) for (const B of ks.length > 1 ? range(bsteps) : [0]) {
+    const S = Rpe.floor(Math.min(...pts.map((p) => p.cap - p.k * B - p.i * J)) + 1e-9, STEP);
+    const at = (p) => S + p.k * B + p.i * J;
+    let worst = -Infinity, sum = 0;
+    pts.forEach((p) => { const d = p.target - at(p); worst = Math.max(worst, d); sum += Math.abs(d); });
+    cands.push({ J, B, S, worst, sum, end: Math.max(...ends.map((p) => p.target - at(p))) });
+  }
+  const floorWorst = Math.min(...cands.map((c) => c.worst));
+  const best = cands.filter((c) => c.worst <= floorWorst + STEP + 1e-9).sort((a, b) =>
+    Math.abs(b.J) - Math.abs(a.J) || Math.abs(b.B) - Math.abs(a.B) || a.end - b.end || a.sum - b.sum)[0];
+  return { w: (p) => best.S + p.k * best.B + p.i * best.J, worst: best.worst };
+}
+/**
+ * Weights [block][week][group]. Hard rules:
+ * - Jumps are always equal. A line is one set group of a block (same kind and variation, e.g. "Back-off · Band"),
+ *   in every week it appears in. It rises by one equal jump per week, and consecutive blocks that have the same line
+ *   form a run that also steps by one equal jump from block to block (see fitLine).
+ * - No set goes above its own planned load + 1% of 1RM, so nothing is heavier than its RPE / % says; sets may land
+ *   under it instead.
+ * - No set goes above the week's top set unless its planned load (RPE / % / kg) is higher than the top's. Top lines
+ *   are fitted first; sets with another variation have their own 1RM and are not compared.
+ * Weights set by hand (L.over, keyed "block-week-group") win.
+ */
+function liftWeights(t, L) {
+  const tolOf = (mods) => { const one = oneFor(t, L, mods); return t.method !== "kg" && one > 0 ? 0.01 * (one + liftBw(L)) : 0; };
+  const W = t.blocks.map((blk) => blk.weeks.map((wk) => wk.groups.map((g) => r25(rawGroup(t, L, g)))));
+  // Lines of each block: "kind|variation#n" (n-th such group in a week) → the weeks and positions it is in.
+  const lines = t.blocks.map((blk) => {
+    const m = new Map();
+    blk.weeks.forEach((wk, i) => {
+      const seen = {};
+      wk.groups.forEach((g, gi) => {
+        const k = lineKey(g), id = `${k}#${(seen[k] = (seen[k] ?? 0) + 1)}`;
+        if (!m.has(id)) m.set(id, []);
+        m.get(id).push({ i, gi });
+      });
+    });
+    return m;
+  });
+  // Runs: consecutive blocks sharing a line. Top lines first, so the others can be kept under the top set.
+  const done = t.blocks.map(() => new Set()), runs = [];
+  t.blocks.forEach((_, k0) => lines[k0].forEach((__, id) => {
+    if (done[k0].has(id)) return;
+    let k1 = k0;
+    while (k1 + 1 < t.blocks.length && lines[k1 + 1].has(id)) done[++k1].add(id);
+    runs.push({ id, k0, k1 });
+  }));
+  runs.sort((a, b) => b.id.startsWith("TOP|") - a.id.startsWith("TOP|"));
+  /** The week's top set, when this group must stay at or under it (same variation, planned load not higher). */
+  const topCap = (k, i, g) => {
+    if (g.kind === "TOP") return Infinity;
+    const gs = t.blocks[k].weeks[i].groups, ti = gs.findIndex((x) => x.kind === "TOP");
+    if (ti < 0 || modText(gs[ti].mods) !== modText(g.mods) || (num(g.load) ?? 0) > (num(gs[ti].load) ?? 0)) return Infinity;
+    return W[k][i][ti];
+  };
+  runs.forEach(({ id, k0, k1 }) => {
+    const pts = [];
+    for (let k = k0; k <= k1; k++) lines[k].get(id).forEach(({ i, gi }) => {
+      const g = t.blocks[k].weeks[i].groups[gi], target = rawGroup(t, L, g);
+      pts.push({ k: k - k0, i, gi, target, cap: Math.min(target + tolOf(g.mods), topCap(k, i, g)) });
+    });
+    const fit = fitLine(pts);
+    pts.forEach((p) => (W[k0 + p.k][p.i][p.gi] = r25(fit.w(p))));
+  });
+  t.blocks.forEach((blk, bi) => blk.weeks.forEach((wk, wi) => wk.groups.forEach((_, gi) => {
+    const o = L.over?.[`${bi}-${wi}-${gi}`];
+    if (o != null) W[bi][wi][gi] = o;
+  })));
+  return W;
+}
+/** The exercise's weeks as saved in a cycle: every set listed on its own, variation sets tagged. */
+function liftPlan(t, L) {
+  const W = liftWeights(t, L);
+  return t.blocks.flatMap((blk, bi) => blk.weeks.map((wk, wi) => ({
+    block: bi + 1, wk: wi + 1,
+    sets: wk.groups.flatMap((g, gi) => (liftOk(L, g) ? Array.from({ length: Math.max(0, parseInt(g.sets) || 0) }, () => ({
+      kind: g.kind, n: 1, reps: Math.max(1, parseInt(g.reps) || 1), w: W[bi][wi][gi], ...(g.mods?.length ? { mods: [...g.mods] } : {}),
+    })) : [])),
+  })));
 }
 
 // ================= Today's plan for an exercise =================
 function expand(entries) {
   return entries.flatMap((e) => Array.from({ length: Math.max(1, e.n || 1) }, () => ({
-    kind: e.kind, reps: String(e.reps ?? ""), t: e.t ? String(e.t) : "", w: e.w == null || e.w === "" ? "" : fmt(e.w), band: e.band ?? "", done: false,
+    kind: e.kind, reps: String(e.reps ?? ""), t: e.t ? String(e.t) : "", w: e.w == null || e.w === "" ? "" : fmt(e.w), band: e.band ?? "", mods: e.mods ? [...e.mods] : [], done: false,
   })));
 }
 
 function planFor(name, date = today()) {
   const b = activeBlock();
-  const i = b?.lifts.findIndex((l) => l.lift === name);
-  if (i >= 0) {
-    const wk = liftWeek(b, i, date);
-    if (wk >= 1 && wk <= b.weeks) return { type: "block", week: wk, sets: expand(b.lifts[i].plan[wk - 1].sets) };
+  // The lift's standard entry first, then its variation entries (each with its own progression), in cycle order.
+  const cfgs = (b?.lifts.filter((l) => l.lift === name) ?? []).sort((x, y) => !!x.variant?.length - !!y.variant?.length);
+  if (cfgs.length) {
+    const wk = liftWeek(b, b.lifts.indexOf(cfgs[0]), date);
+    const sets = wk >= 1 && wk <= b.weeks ? cfgs.flatMap((c) => c.plan[wk - 1]?.sets ?? []) : [];
+    if (sets.length) return { type: "block", week: wk, sets: expand(sets) };
   }
   const last = sessionsOf(name).find((s) => s.date !== date);
   if (last) return { type: "last", sets: expand(last.entries) };
   return { type: "new", sets: [] };
 }
 
-/** Rows = program set count (or block set count), pre-filled in order from the plan. */
-function buildRows(name, setsText, date) {
+/**
+ * Rows = program set count (or block set count), pre-filled in order from the plan. Variations come from the cycle;
+ * outside a cycle from the split (itemMods: one list per set) when it sets any, else from the last session.
+ */
+function buildRows(name, setsText, date, itemMods = null) {
   const p = planFor(name, date);
   const count = p.type === "block" ? p.sets.length : setCount(setsText);
   const rows = Array.from({ length: count }, (_, i) => ({ ...(p.sets[i] ?? p.sets.at(-1) ?? { kind: "Set", reps: "", w: "" }), done: false }));
+  rows.forEach((r) => (r.mods = [...(r.mods ?? [])]));
+  if (p.type !== "block" && itemMods?.some((m) => m?.length)) rows.forEach((r, i) => (r.mods = [...(itemMods[i] ?? [])]));
   return { rows, plan: p };
 }
 
@@ -364,7 +561,7 @@ const ICONS = {
   trash: '<path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6"/>',
   swap: '<path d="M7 4 3 8l4 4M3 8h14M17 20l4-4-4-4M21 16H7"/>',
   play: '<path d="M8 5v14l11-7z"/>', circle: '<circle cx="12" cy="12" r="7"/>', skip: '<path d="M5 5l10 7-10 7zM19 5v14"/>',
-  up: '<path d="m18 15-6-6-6 6"/>', down: '<path d="m6 9 6 6 6-6"/>', arrowUp: '<path d="M12 19V5M5 12l7-7 7 7"/>',
+  up: '<path d="m18 15-6-6-6 6"/>', copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/>', down: '<path d="m6 9 6 6 6-6"/>', arrowUp: '<path d="M12 19V5M5 12l7-7 7 7"/>',
 };
 const ic = (name) => svg(ICONS[name], "ic");
 const chev = (open) => ic(open ? "up" : "down");
@@ -373,7 +570,7 @@ const TABS = [
   ["stats", "Stats", svg('<path d="M8 21h8M12 17v4"/><path d="M7 4h10v5a5 5 0 0 1-10 0z"/><path d="M17 6h3v1a3 3 0 0 1-3 3M7 6H4v1a3 3 0 0 0 3 3"/>')],
   ["home", "Home", svg('<path d="M3 11l9-7 9 7"/><path d="M5 10v10h14V10"/><path d="M10 20v-5h4v5"/>')],
   ["programs", "Splits", svg('<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4M7 14h4M7 17h7"/>')],
-  ["blocks", "Blocks", svg('<path d="M4 20V15h4v-4h4V7h4V3h4"/><path d="M3 21h18"/>')],
+  ["blocks", "Cycles", svg('<path d="M4 20V15h4v-4h4V7h4V3h4"/><path d="M3 21h18"/>')],
 ];
 
 function render() {
@@ -404,6 +601,7 @@ function handleBack() {
   else if (ui.settings) ui.settings = false;
   else if (ui.swap != null) { ui.swap = null; ui.pick = null; }
   else if (ui.pb) ui.pb = null;
+  else if (ui.be?.step > 1) return goStep(ui.be.scope != null ? 3 : ui.be.step - 1), true;
   else if (ui.be) ui.be = null;
   else if (ui.rb) ui.rb = null;
   else if (ui.tab === "home" && ui.view === "day") ui.view = "home";
@@ -422,7 +620,13 @@ function toast(msg) {
   toast.t = setTimeout(() => { ui.toast = null; render(); }, 2500);
 }
 const stat = (label, value) => `<div class="stat"><div class="v">${value}</div><div class="l">${label}</div></div>`;
-const goalText = (sets) => sets.map((s) => `${s.reps}x${s.w || "?"}`).join(" · ");
+const goalText = (sets) => sets.map((s) => `${s.reps}x${s.w || "?"}${s.mods?.length ? ` (${esc(modText(s.mods))})` : ""}`).join(" · ");
+/** "Paused / std / Band + Pin" — a split item's variation per set, or "" when it has none. */
+function itemModsText(it) {
+  if (!it.mods?.some((m) => m?.length)) return "";
+  return Array.from({ length: setCount(it.sets) }, (_, j) => modText(it.mods[j]) || "std").join(" / ");
+}
+const itemModsTag = (it) => (itemModsText(it) ? ` <span class="mods">${esc(itemModsText(it))}</span>` : "");
 
 // ================= HOME =================
 function renderHome() {
@@ -447,7 +651,7 @@ function renderHome() {
         <div class="ex-name">${esc(program(w.programId)?.days[w.dayIdx]?.name)}</div>
         <div class="muted">${w.items.filter((i) => i.status !== "pending").length}/${w.items.length} exercises done · tap to continue</div></button>` : ""}
     <div><div class="title">Current split</div><div class="ex-name">${esc(prog.name)}</div>
-      ${b ? `<div class="muted">Active block: <b class="lime">${esc(b.name)}</b> · ${b.weeks} weeks</div>` : ""}</div>
+      ${b ? `<div class="muted">Active cycle: <b class="lime">${esc(b.name)}</b> · ${b.weeks} weeks</div>` : ""}</div>
     ${order.map((i) => dayCard(prog.days[i], i, { active: i === active, next: active == null && i === todo[0], doneOn: doneOn[i], locked: !!w && i !== active, canMove: active == null && todo.includes(i) && i !== todo[0] })).join("")}
     ${skipped.map((i) => `<div class="card done-day"><div class="row"><b class="grow">${esc(prog.days[i].name)} · Skipped this week</b>
       <button class="btn-t sm" onclick="skipDay(${i},false)">Undo</button></div>
@@ -468,8 +672,8 @@ function dayCard(d, i, s) {
   return `<div class="card day ${s.active || s.next ? "next" : ""} ${s.doneOn && !s.active ? "done-day" : ""}">
     <div class="row"><b class="grow" style="font-size:18px">${esc(d.name)}</b>${badge}
       ${s.canMove ? `<button class="btn-t sm" onclick="doNext(${i})">Do next</button>` : ""}</div>
-    <table class="plan">${d.items.map((it) => `<tr><td class="mono muted">${esc(setsLabel(it.sets))}</td><td>${esc(it.label)}</td></tr>`).join("")}</table>
-    ${goals.length && !s.doneOn ? `<div class="goals">${goals.map(({ ex, p }) => `<div><b>${esc(ex)} · W${p.week}</b> <span class="mono">${goalText(p.sets)}</span></div>`).join("")}</div>` : ""}
+    <table class="plan">${d.items.map((it) => `<tr><td class="mono muted">${esc(setsLabel(it.sets))}</td><td>${esc(it.label)}${itemModsTag(it)}</td></tr>`).join("")}</table>
+    ${goals.length && !s.doneOn ? `<div class="goals">${goals.map(({ ex, p }) => `<div><b>${esc(ex)} · ${cyclePos(activeBlock(), p.week)}</b> <span class="mono">${goalText(p.sets)}</span></div>`).join("")}</div>` : ""}
     ${btn}
     ${!s.active && !s.doneOn ? `<button class="btn-t sm" onclick="skipDay(${i},true)">${ic("skip")} Skip this week</button>` : ""}
   </div>`;
@@ -486,7 +690,8 @@ function startDay(dayIdx) {
       programId: prog.id, dayIdx, date: today(), current: 0, bw: fmt(bwAt()),
       items: prog.days[dayIdx].items.map((it) => {
         const r = resolveItem(it.label, it.pool);
-        return { label: it.label, sets: it.sets, exercise: r.exercise ?? null, options: r.options ?? null, status: "pending", rows: null, planType: null, logIds: [] };
+        const mods = r.exercise && it.mods?.some((m) => m?.length) ? it.mods : null;
+        return { label: it.label, sets: it.sets, exercise: r.exercise ?? null, options: r.options ?? null, mods, status: "pending", rows: null, planType: null, logIds: [] };
       }),
     };
     save();
@@ -497,7 +702,7 @@ function startDay(dayIdx) {
 
 function ensureRows(item) {
   if (item.exercise && !item.rows) {
-    const { rows, plan } = buildRows(item.exercise, item.sets, db.workout.date);
+    const { rows, plan } = buildRows(item.exercise, item.sets, db.workout.date, item.mods);
     item.rows = rows; item.planType = plan.type;
     save();
   }
@@ -553,8 +758,8 @@ function togglePick(name) {
 function applyPick(i) {
   const w = db.workout, it = w.items[i], sel = ui.pick.sel, keep = sel.includes(it.exercise);
   const items = sel.map((name, k) => name === it.exercise ? it
-    : !keep && k === 0 ? Object.assign(it, { exercise: name, rows: null, planType: null })
-    : { label: it.label, sets: it.sets, exercise: name, options: it.options, status: "pending", rows: null, planType: null, logIds: [] });
+    : !keep && k === 0 ? Object.assign(it, { exercise: name, rows: null, planType: null, mods: null })
+    : { label: it.label, sets: it.sets, exercise: name, options: it.options, mods: null, status: "pending", rows: null, planType: null, logIds: [] });
   w.items.splice(i, 1, ...items);
   ui.swap = null; ui.pick = null;
   save(); render();
@@ -568,7 +773,7 @@ function upNextCard(item, i) {
       <div class="ex-name">${esc(item.exercise)}</div></div>
       <button class="btn-o sm" onclick="ui.swap=${i};render()">${ic("swap")} Change</button></div>
     ${setsTable(item.exercise, item.rows, (j, f) => `setRow(${i},${j},'${f}',this.value)`, (j) => `cycleBand(${i},${j})`,
-      (r, j) => `<button class="tick ${r.done ? "on" : ""}" onclick="toggleDone(${i},${j})">${ic("check")}</button>`, (r) => (r.done ? "set-done" : ""))}
+      (r, j) => `<button class="tick ${r.done ? "on" : ""}" onclick="toggleDone(${i},${j})">${ic("check")}</button>`, (r) => (r.done ? "set-done" : ""), `w:${i}`)}
     <div class="row"><button class="btn-t" onclick="addRow(${i})">${ic("plus")} Set</button>
       ${item.rows.length > 1 ? `<button class="btn-t muted" onclick="removeRow(${i})">${ic("minus")} Set</button>` : ""}
       <span class="grow"></span><button class="btn-t" onclick="skipItem(${i})">Skip</button>
@@ -583,10 +788,10 @@ function itemRow(it, i) {
   if (it.status === "skipped") summary = "skipped";
   else if (!it.exercise) summary = "choose exercise";
   else {
-    const rows = it.rows ?? buildRows(it.exercise, it.sets, w.date).rows;
+    const rows = it.rows ?? buildRows(it.exercise, it.sets, w.date, it.mods).rows;
     const shown = it.status === "done" && rows.some((r) => r.done) ? rows.filter((r) => r.done) : rows;
     const logs = shown.map((r) => rowToLog(r, it.exercise)).filter(Boolean);
-    summary = groupSets(logs).map((g) => setText({ ...g, band: null }) + (g.band ? ` ${g.band}` : "")).join(" · ") || (it.status === "done" ? "done" : `${rows.length} sets`);
+    summary = groupSets(logs).map((g) => setText({ ...g, band: null, mods: null }) + (g.band ? ` ${g.band}` : "") + (g.mods ? ` (${modText(g.mods)})` : "")).join(" · ") || (it.status === "done" ? "done" : `${rows.length} sets`);
   }
   return `<div class="item-wrap"><button class="item ${it.status} ${i === w.current ? "cur" : ""}" onclick="focusItem(${i})">
     <span class="st">${icon}</span>
@@ -615,10 +820,10 @@ function openPicker(target) { ui.modal = { type: "addEx", q: "", target }; rende
 function openAddExercise() { openPicker({ mode: "add" }); }
 function addExerciseList() {
   const raw = ui.modal.q.trim(), qText = raw.toLowerCase();
-  const list = db.exercises.filter((e) => !qText || [e.name, e.muscle, e.pattern].some((s) => s.toLowerCase().includes(qText)));
+  const list = db.exercises.filter((e) => !qText || [e.name, ...musclesOf(e), e.pattern].some((s) => s.toLowerCase().includes(qText)));
   const create = `<button class="btn-o" style="text-align:center" onclick="openExercise(null, ui.modal.target, ${q(raw)})">${ic("plus")} Create ${raw && !exByName(raw) ? `“${esc(raw)}”` : "new exercise"}</button>`;
   $("addex-list").innerHTML = (raw && !exByName(raw) ? create : "") + list.map((e) => `<button class="item" onclick="pickExercise(${q(e.name)})">
-    <div class="grow"><div>${esc(e.name)}</div><div class="muted" style="font-size:12px">${esc(e.muscle)} · ${esc(e.pattern)}</div></div><span class="lime">${ic("plus")}</span></button>`).join("")
+    <div class="grow"><div>${esc(e.name)}</div><div class="muted" style="font-size:12px">${esc(e.pattern)} · ${esc(musclesOf(e).join(", "))}</div></div><span class="lime">${ic("plus")}</span></button>`).join("")
     + (raw && !exByName(raw) ? "" : create);
 }
 function pickExercise(name, target = ui.modal.target) {
@@ -651,10 +856,11 @@ function setWorkoutBw(value) {
 function toggleDone(i, j) { const r = db.workout.items[i].rows[j]; r.done = !r.done; save(); render(); }
 function addRow(i) {
   const rows = db.workout.items[i].rows;
-  rows.push({ ...(rows.at(-1) ?? { kind: "Set", reps: "", w: "" }), done: false });
+  const last = rows.at(-1) ?? { kind: "Set", reps: "", w: "" };
+  rows.push({ ...last, mods: [...(last.mods ?? [])], done: false });
   save(); render();
 }
-function removeRow(i) { db.workout.items[i].rows.pop(); save(); render(); }
+function removeRow(i) { db.workout.items[i].rows.pop(); ui.modRow = null; save(); render(); }
 function focusItem(i) {
   db.workout.items[i].status = "pending";
   db.workout.current = i; ui.swap = null; ui.pick = null;
@@ -744,7 +950,7 @@ function renderHistory() {
 function editSession(date) {
   const lift = ui.hist.lift;
   const rows = date ? expand(db.logs.filter((l) => l.lift === lift && l.date === date)) : [{ reps: "", t: "", w: "", band: "" }];
-  ui.modal = { type: "session", lift, orig: date, date: date ?? today(), rows };
+  ui.modal = { type: "session", lift, orig: date, date: date ?? today(), rows }; ui.modRow = null;
   renderModal();
 }
 function saveSession() {
@@ -800,7 +1006,7 @@ function runCard() {
   }
   if (wk > n) {
     return `<div class="card day col">${head(`<span class="badge">DONE</span>`)}
-      <div class="muted">All ${n} weeks finished. Start a new plan in Blocks → Running plans.</div>
+      <div class="muted">All ${n} weeks finished. Start a new plan in Cycles → Running plans.</div>
       <button class="btn-o start" onclick="stopRunPlan(${p.id})">Close plan</button></div>`;
   }
   const week = planWeek(p, wk), dow = todayDow();
@@ -1090,7 +1296,7 @@ function statsRecords() {
   };
   const main = mainLifts();
   const prs = liftsWithHistory().filter((name) => main.includes(name)).map((name) => {
-    const all = allHistory().filter((h) => h.lift === name && h.reps > 0 && h.w != null);
+    const all = allHistory().filter((h) => h.lift === name && h.reps > 0 && h.w != null && isStd(h));
     // Rep max = heaviest load actually lifted for exactly that many reps (unless corrected by hand); 1 rep = 1RM.
     const repMax = Object.fromEntries(REP_PRS.map((r) => {
       const ov = db.prOverrides[name]?.[r];
@@ -1100,6 +1306,13 @@ function statsRecords() {
   });
   const cls = (pr) => `mono editable ${pr?.edited ? "edited" : ""}`;
   const recs = db.liftRecords.slice().sort((a, b) => a.lift.localeCompare(b.lift) || b.w - a.w);
+  // Best logged set (by e1RM) of each lift + variation combination, kept apart from the standard PRs.
+  const varBest = {};
+  allHistory().filter((h) => !isStd(h) && h.reps > 0 && h.w != null && logType(h.lift).measure === "reps").forEach((h) => {
+    const key = `${h.lift}|${modText(h.mods)}`, e1 = Rpe.oneRm(h.w, h.reps, 10, bwOf(h.lift, h.date));
+    if (!varBest[key] || e1 > varBest[key].e1) varBest[key] = { h, e1 };
+  });
+  const vb = Object.values(varBest).sort((a, b) => a.h.lift.localeCompare(b.h.lift) || modText(a.h.mods).localeCompare(modText(b.h.mods)));
   return `
     <div class="card" style="padding:8px"><div class="title" style="padding:6px">1RM · heaviest single</div>
       <table class="hist"><tr><th>Lift</th><th>1RM</th><th>BW</th><th>Date</th></tr>
@@ -1113,6 +1326,11 @@ function statsRecords() {
       ${prs.map((p) => `<tr><td><b>${esc(p.name)}</b></td>${REP_PRS.map((r) =>
         `<td class="${cls(p.repMax[r])}" onclick="editPr(${q(p.name)},${r})" title="${p.repMax[r]?.date ? dmy(p.repMax[r].date) : ""}">${p.repMax[r] ? fmt(p.repMax[r].w) : "–"}</td>`).join("")}</tr>`).join("")}
       </table></div>
+    ${vb.length ? `<div class="card" style="padding:8px"><div class="title" style="padding:6px">Variation bests · from logged sets</div>
+      <table class="hist"><tr><th>Lift</th><th>Best set</th><th>e1RM</th><th>Date</th></tr>
+      ${vb.map(({ h, e1 }) => `<tr><td><b>${esc(h.lift)}</b><div class="muted">${esc(modText(h.mods))}</div></td><td class="mono lime">${h.reps}x${fmt(h.w)}</td>
+        <td class="mono">${fmt(Math.round(e1 * 10) / 10)}</td><td class="mono muted">${dmy(h.date)}</td></tr>`).join("")}
+      </table><div class="muted" style="padding:6px">Sets with a variation (paused, pins, bands, chains…) don't count towards the standard PRs above.</div></div>` : ""}
     <div class="card col"><div class="title">Variations & other lifts</div>
       ${recs.length ? `<table class="hist"><tr><th>Lift</th><th>Set</th><th>Date</th><th></th></tr>
         ${recs.map((r) => `<tr><td><b>${esc(r.lift)}</b>${r.variant ? `<div class="muted">${esc(r.variant)}</div>` : ""}</td>
@@ -1161,7 +1379,7 @@ function renderPrograms() {
         <div class="grow"><b>${esc(p.name)}</b> ${isCur ? '<span class="badge">CURRENT</span>' : ""}
           <div class="muted">${p.days.length}-day split</div></div><span>${chev(open)}</span></div>
       ${open ? `<div class="days">${p.days.map((d) => `<div class="pday"><b>${esc(d.name)}</b>
-          ${d.items.map((it) => `<div><span class="mono muted">${esc(setsLabel(it.sets))}</span> ${esc(it.label)}</div>`).join("")}</div>`).join("")}</div>
+          ${d.items.map((it) => `<div><span class="mono muted">${esc(setsLabel(it.sets))}</span> ${esc(it.label)}${itemModsTag(it)}</div>`).join("")}</div>`).join("")}</div>
         <div class="row">${isCur ? "" : `<button class="btn" onclick="makeCurrent(${p.id})">Make current</button>`}
           <span class="grow"></span><button class="btn-t" onclick="openProgramBuilder(${p.id})">Edit</button>
           ${isCur ? "" : `<button class="btn-t red" onclick="deleteProgram(${p.id})">Delete</button>`}</div>` : ""}
@@ -1196,17 +1414,34 @@ function renderProgramBuilder() {
       <div class="row"><input value="${esc(d.name)}" onchange="ui.pb.days[${di}].name=this.value" style="font-weight:700">
         ${pb.days.length > 1 ? `<button class="icon" onclick="ui.pb.days.splice(${di},1);render()">${ic("trash")}</button>` : ""}</div>
       ${d.items.map((it, k) => `<div class="row">
-        <input class="sets-in" inputmode="numeric" value="${esc(String(it.sets).replace(/x$/i, ""))}" onchange="ui.pb.days[${di}].items[${k}].sets=this.value" title="Sets">
+        <input class="sets-in" inputmode="numeric" value="${esc(String(it.sets).replace(/x$/i, ""))}" onchange="ui.pb.days[${di}].items[${k}].sets=this.value;render()" title="Sets">
         <span class="muted">×</span>
         <select onchange="setPbLabel(${di},${k},this.value)">${exerciseOptions(it.label)}</select>
-        <button class="icon" onclick="ui.pb.days[${di}].items.splice(${k},1);render()">${ic("x")}</button></div>${SLOTS[it.label] ? poolPicker(it, di, k) : ""}`).join("")}
+        <button class="icon" onclick="ui.pb.days[${di}].items.splice(${k},1);render()">${ic("x")}</button></div>${SLOTS[it.label] ? poolPicker(it, di, k) : modPicker(it, di, k)}`).join("")}
       <button class="btn-t" onclick="ui.pb.days[${di}].items.push({sets:'3',label:'Leg isolation'});render()">${ic("plus")} Exercise</button>
     </div>`).join("")}
     <button class="btn-o" style="text-align:center" onclick="ui.pb.days.push({name:'Day ${pb.days.length + 1}',items:[]});render()">${ic("plus")} Add day</button>
     <label class="chk-item"><input type="checkbox" ${pb.makeCurrent ? "checked" : ""} onchange="ui.pb.makeCurrent=this.checked"> Set as current split</label>
     <button class="btn" onclick="saveProgram()">Save split</button>`;
 }
-function setPbLabel(di, k, label) { const it = ui.pb.days[di].items[k]; it.label = label; delete it.pool; render(); }
+function setPbLabel(di, k, label) { const it = ui.pb.days[di].items[k]; it.label = label; delete it.pool; delete it.mods; render(); }
+/** Under an exercise with variations: which variation each set uses (combine freely; none = standard). */
+function modPicker(it, di, k) {
+  const vars = variationsOf(it.label);
+  if (!vars.length) return "";
+  const key = `m${di}-${k}`, open = ui.pbPool === key;
+  return `<button class="btn-t sm pool-btn" onclick="ui.pbPool=${open ? "null" : q(key)};render()">Variations · ${esc(itemModsText(it) || "standard")} ${chev(open)}</button>
+    ${open ? `<div class="pool col">${Array.from({ length: setCount(it.sets) }, (_, j) => `<div class="row wrap" style="gap:6px"><span class="muted" style="width:44px">Set ${j + 1}</span>
+      ${vars.map((v) => `<button class="fchip ${it.mods?.[j]?.includes(v) ? "sel" : ""}" onclick="togglePbMod(${di},${k},${j},${q(v)})">${esc(v)}</button>`).join("")}</div>`).join("")}
+      <div class="muted">Used when no cycle plans this exercise. Variation sets don't count towards standard PRs.</div></div>` : ""}`;
+}
+function togglePbMod(di, k, j, v) {
+  const it = ui.pb.days[di].items[k];
+  it.mods = Array.from({ length: Math.max(setCount(it.sets), it.mods?.length ?? 0) }, (_, x) => it.mods?.[x] ?? []);
+  it.mods[j] = toggled(it.mods[j], v, it.label);
+  if (!it.mods.some((m) => m.length)) delete it.mods;
+  render();
+}
 /** A placeholder's default exercises: its own pick (any exercise) or, when none, every exercise matching the slot. */
 const poolOf = (it) => resolveItem(it.label, it.pool).options;
 /** Under a placeholder: which exercises show up as buttons on the day; "Choose any" adds others from the library. */
@@ -1247,7 +1482,7 @@ function renderBlocks() {
     <span class="title grow" style="text-align:left">${label} · ${n}</span><span>${chev(ui[key])}</span></button>`;
   if (tab === "running") {
     const act = activeRunPlan(), past = db.runPlans.filter((p) => !p.active).sort((a, b) => (a.start < b.start ? 1 : -1));
-    setTop("Blocks", "Running plans", `<button class="btn sm" onclick="openRunBuilder()">${ic("plus")} New plan</button>${SETTINGS_BTN}`);
+    setTop("Cycles", "Running plans", `<button class="btn sm" onclick="openRunBuilder()">${ic("plus")} New plan</button>${SETTINGS_BTN}`);
     $("main").innerHTML = `${segTabs([["strength", "Strength"], ["running", "Running"]], tab, "blockTab")}
       ${act ? runPlanCard(act) : `<div class="card muted">No active running plan. Start one with New plan, or reuse a previous plan below.</div>`}
       ${past.length ? pastToggle("pastRunOpen", "Previous plans", past.length) + (ui.pastRunOpen ? past.map(runPlanCard).join("") : "") : ""}`;
@@ -1255,10 +1490,10 @@ function renderBlocks() {
   }
   const act = activeBlock();
   const past = db.blocks.filter((b) => !b.active).slice().reverse();
-  setTop("Blocks", "Periodization for main lifts", `<button class="btn sm" onclick="openBlockBuilder()">${ic("plus")} New block</button>${SETTINGS_BTN}`);
+  setTop("Cycles", "Periodization", `<button class="btn sm" onclick="openBlockBuilder()">${ic("plus")} New cycle</button>${SETTINGS_BTN}`);
   $("main").innerHTML = `${segTabs([["strength", "Strength"], ["running", "Running"]], tab, "blockTab")}
-    ${act ? blockCard(act) : `<div class="card muted">No active block. Workouts are pre-filled from your last session.</div>`}
-    ${past.length ? pastToggle("pastBlocksOpen", "Previous blocks", past.length) + (ui.pastBlocksOpen ? past.map(blockCard).join("") : "") : ""}
+    ${act ? blockCard(act) : `<div class="card muted">No active cycle. Workouts are pre-filled from your last session.</div>`}
+    ${past.length ? pastToggle("pastBlocksOpen", "Previous cycles", past.length) + (ui.pastBlocksOpen ? past.map(blockCard).join("") : "") : ""}
     ${rpeCard()}`;
   rpeRefresh();
 }
@@ -1267,20 +1502,21 @@ function blockCard(b) {
   return `<div class="card ${b.active ? "cur-prog" : ""}">
     <div class="row" style="cursor:pointer" onclick="ui.blockOpen[${b.id}]=${!open};render()">
       <div class="grow"><b>${esc(b.name)}</b> ${b.active ? '<span class="badge">ACTIVE</span>' : ""}
-        <div class="muted">${dmy(b.start)}${b.ended ? ` – ${dmy(b.ended)}` : ""} · ${b.weeks} weeks</div>
-        <div class="muted">${b.lifts.map((l) => esc(l.lift)).join(" · ")}</div></div><span>${chev(open)}</span></div>
+        <div class="muted">${dmy(b.start)}${b.ended ? ` – ${dmy(b.ended)}` : ""} · ${b.blockLens?.length > 1 ? `${b.blockLens.length} blocks · ${b.blockLens.join(" + ")} weeks${hasTest(b) ? " + test" : ""}` : nBlocks(b) > 1 ? `${nBlocks(b)} blocks × ${b.blockWeeks} weeks${hasTest(b) ? " + test" : ""}` : `${b.weeks} weeks`}</div>
+        <div class="muted">${b.lifts.map((l) => esc(cfgName(l))).join(" · ")}</div></div><span>${chev(open)}</span></div>
     ${open ? `${b.active ? `<div class="muted">Each lift advances once per date with logged sets. Adjust its next week below.</div>` : ""}
       ${b.lifts.map((l, li) => {
         const wk = b.active ? liftWeek(b, li) : 0;
-        const picker = wk ? `<label class="f">${esc(l.lift)} · Next week<select onchange="setLiftWeek(${li},Number(this.value))">
-          ${l.plan.map((p, i) => `<option value="${i + 1}" ${wk === i + 1 ? "selected" : ""}>${p.test ? "Test week" : `Week ${i + 1}`}</option>`).join("")}
-          <option value="${b.weeks + 1}" ${wk > b.weeks ? "selected" : ""}>Complete</option></select></label>` : "";
-        return picker + planTable(l, l.plan, wk, null, `setTestTarget(${b.id},${li},this.value)`);
+        const picker = wk && b.lifts.findIndex((c) => c.lift === l.lift) === li ? `<label class="f">${esc(l.lift)} · Next week<select onchange="setLiftWeek(${li},this.selectedIndex)">
+          ${trainingWeeks(b, li).map((w) => `<option ${wk === w ? "selected" : ""}>${l.plan[w - 1]?.test ? "Test week" : cyclePos(b, w)}</option>`).join("")}
+          <option ${wk > b.weeks ? "selected" : ""}>Complete</option></select></label>` : "";
+        return picker + planTable(l, l.plan, wk, `setTestTarget(${b.id},${li},this.value)`);
       }).join("")}
       <div class="row wrap">${hasTest(b)
         ? `<button class="btn-t" onclick="removeTestWeek(${b.id})">Remove test week</button>`
         : `<button class="btn-t" onclick="addTestWeek(${b.id})">${ic("plus")} Add test week</button>`}
-        <span class="grow"></span><button class="btn-t" onclick="openBlockBuilder(${b.id})">Copy as new</button>
+        <span class="grow"></span>${b.builder ? `<button class="btn-t" onclick="editBlock(${b.id})">Edit</button>` : ""}
+        <button class="btn-t" onclick="openBlockBuilder(${b.id})">Copy as new</button>
         <button class="btn-t red" onclick="deleteBlock(${b.id})">Delete</button></div>` : ""}
   </div>`;
 }
@@ -1292,11 +1528,11 @@ function testWeek(lift, target, bw = exByName(lift)?.bw ? BW_FACTOR * bwAt() : 0
 }
 /** Default test target: the higher of the block's 1RM and the heaviest single ever logged. */
 const defaultTestTarget = (cfg) =>
-  r25(Math.max(num(cfg.oneRm) || 0, ...allHistory().filter((h) => h.lift === cfg.lift && h.reps === 1).map((h) => h.w)));
+  r25(Math.max(num(cfg.oneRm) || 0, ...allHistory().filter((h) => h.lift === cfg.lift && h.reps === 1 && isStd(h)).map((h) => h.w)));
 const hasTest = (b) => b.lifts.some((l) => l.plan.at(-1)?.test);
 function addTestWeek(id) {
   const b = db.blocks.find((x) => x.id === id);
-  b.lifts.forEach((l) => l.plan.push(testWeek(l.lift, defaultTestTarget(l))));
+  b.lifts.forEach((l) => { if (!l.variant?.length) l.plan.push(testWeek(l.lift, defaultTestTarget(l))); });
   b.weeks += 1;
   save(); toast("Test week added — tap a target to change it");
 }
@@ -1312,133 +1548,586 @@ function setTestTarget(id, li, value) {
   save(); render();
 }
 
-const modelLabel = (c) => c.model === "custom" ? "Single + back-offs"
+const modelLabel = (c) => c.model === "tmpl" ? METHODS[c.method]?.[0] ?? "" : c.model === "custom" ? "Single + back-offs"
   : `${c.model === "drop" ? "Rep drop" : "Top + back-off"} · ${{ rpe: "RPE", pct: "% of 1RM", kg: "Weight" }[c.method]}`;
-/** Week table. editIdx makes weights editable (block builder); testEdit is the handler for the test target input. */
-function planTable(cfg, plan, curWeek = 0, editIdx = null, testEdit = null) {
-  const tb = cfg.model === "tb";
+/** Week table of a saved cycle; testEdit is the handler for the test target input. */
+function planTable(cfg, plan, curWeek = 0, testEdit = null) {
+  const tb = cfg.model === "tb", tmpl = cfg.model === "tmpl";
   const one = num(cfg.oneRm), bw = exByName(cfg.lift)?.bw ? BW_FACTOR * (num(cfg.bw) ?? bwAt()) : 0;
   const pct = (w) => (one > 0 ? `${Math.round(((w + bw) / (one + bw)) * 1000) / 10}%` : "");
-  const over = cfg.over || {};
-  const kg = (part, i, w) => editIdx == null ? fmt(w)
-    : `<input class="ov ${over[`${part}${i}`] != null ? "edited" : ""}" inputmode="decimal" value="${fmt(w)}" onchange="setOverride(${editIdx},'${part}',${i},this.value)">`;
+  const kg = (part, i, w) => fmt(w);
   const testRow = (wk) => {
     const last = wk.sets.at(-1);
     const target = testEdit ? `<input class="ov" inputmode="decimal" value="${fmt(last.w)}" onchange="${testEdit}">` : fmt(last.w);
     return `<td>T</td><td class="mono" colspan="${tb ? 3 : 1}">${wk.sets.slice(0, -1).map(setText).join(" · ")} · 1x${target}</td><td class="mono muted">${pct(last.w)}</td>`;
   };
-  return `<div class="plan-tbl"><div class="row"><b>${esc(cfg.lift)}</b> <span class="muted grow">${modelLabel(cfg)}</span>
-      ${editIdx != null && Object.keys(over).length ? `<button class="btn-t sm" onclick="ui.be.lifts[${editIdx}].over={};render()">Reset weights</button>` : ""}</div>
+  return `<div class="plan-tbl"><div class="row"><b>${esc(cfgName(cfg))}</b> <span class="muted grow">${modelLabel(cfg)}</span></div>
     <table class="hist fit"><tr><th>Wk</th>${tb ? `<th>Top</th><th>%</th><th>Back-off</th><th>%</th>` : `<th>Sets</th><th>%</th>`}</tr>
     ${plan.map((wk, i) => {
       const cls = i + 1 === curWeek ? "cur-week" : "";
+      const multi = plan.some((x) => x.block > 1);
+      const head = multi && wk.block && wk.wk === 1 ? `<tr class="blk-row"><td colspan="${tb ? 5 : 3}">Block ${wk.block}</td></tr>` : "";
+      const label = multi && wk.block ? wk.wk : i + 1;
       if (wk.test) return `<tr class="${cls} test-row">${testRow(wk)}</tr>`;
-      if (cfg.model === "custom") {
-        const heaviest = Math.max(...wk.sets.map((s) => s.w));
-        return `<tr class="${cls}"><td>${i + 1}</td><td class="mono">${groupSets(wk.sets).map(setText).join(" · ")}</td><td class="mono muted">${pct(heaviest)}</td></tr>`;
-      }
-      const top = wk.sets[0], bo = wk.sets.filter((s) => s.kind === "Back-off");
-      return `<tr class="${cls}"><td>${i + 1}</td>
-        ${tb ? `<td class="mono">${top.reps}x${kg("T", i, top.w)}</td><td class="mono muted">${pct(top.w)}</td>
-               <td class="mono">${bo.length ? `${bo.length}x${bo[0].reps}x${kg("B", i, bo[0].w)}` : "–"}</td><td class="mono muted">${bo.length ? pct(bo[0].w) : ""}</td>`
-          : `<td class="mono">${wk.sets.length}x${top.reps}x${kg("T", i, top.w)}</td><td class="mono muted">${pct(top.w)}</td>`}</tr>`;
+      return head + rowHtml(wk, i, cls, label);
     }).join("")}</table></div>`;
+  function rowHtml(wk, i, cls, label) {
+    if (tmpl) {
+      // Each set group on its own line, % against the 1RM for standard sets (variations have their own 1RM).
+      const gs = groupSets(wk.sets), std = wk.sets.filter(isStd);
+      return `<tr class="${cls}"><td>${label}</td><td class="mono">${gs.map(setText).join("<br>") || "–"}</td><td class="mono muted">${std.length && cfg.method !== "kg" ? pct(Math.max(...std.map((s) => s.w))) : ""}</td></tr>`;
+    }
+    if (cfg.model === "custom") {
+      const heaviest = Math.max(...wk.sets.map((s) => s.w));
+      return `<tr class="${cls}"><td>${label}</td><td class="mono">${groupSets(wk.sets).map(setText).join(" · ")}</td><td class="mono muted">${pct(heaviest)}</td></tr>`;
+    }
+    const top = wk.sets[0], bo = wk.sets.filter((s) => s.kind === "Back-off");
+    return `<tr class="${cls}"><td>${label}</td>
+      ${tb ? `<td class="mono">${top.reps}x${kg("T", i, top.w)}${modsLine([top])}</td><td class="mono muted">${pct(top.w)}</td>
+             <td class="mono">${bo.length ? `${bo.length}x${bo[0].reps}x${kg("B", i, bo[0].w)}` : "–"}${modsLine(bo)}</td><td class="mono muted">${bo.length ? pct(bo[0].w) : ""}</td>`
+        : `<td class="mono">${wk.sets.length}x${top.reps}x${kg("T", i, top.w)}${modsLine(wk.sets)}</td><td class="mono muted">${pct(top.w)}</td>`}</tr>`;
+  }
 }
-function setOverride(idx, part, week, value) {
-  const cfg = ui.be.lifts[idx], v = num(value);
-  cfg.over ||= {};
-  if (v == null) delete cfg.over[`${part}${week}`];
-  else cfg.over[`${part}${week}`] = v;
-  render();
+/** Variations of a group of sets: one label when they all match, else per set ("std / Band / Band + Pin"). */
+function modsLine(sets) {
+  if (!sets.some((x) => x.mods?.length)) return "";
+  const texts = sets.map((x) => modText(x.mods) || "std");
+  return `<div class="mods">${esc(texts.every((t) => t === texts[0]) ? texts[0] : texts.join(" / "))}</div>`;
 }
 function deleteBlock(id) {
-  if (!confirm("Delete this block?")) return;
+  if (!confirm("Delete this cycle?")) return;
   db.blocks = db.blocks.filter((b) => b.id !== id);
   save(); render();
 }
 
-// Scheme settings shared by every lift unless a lift opts out; weights (1RM, start kg, BW) stay per lift.
-const SHARED = ["model", "topR0", "topR1", "boR0", "boR1", "boSets", "sets", "method", "rpeT0", "rpeT1", "rpeB0", "rpeB1", "pctT0", "pctT1", "pctB0", "pctB1", "kgStep"];
+// ----- Cycle builder: ① generate a template · ② edit it · ③ check each exercise -----
+const SHARED = ["model", "rDw", "bDw", "boKg", "boSets", "sets", "method", "rpeT0", "rpeT1", "rpeB0", "rpeB1", "pctT0", "pctT1", "pctB0", "pctB1", "kgStep"];
 const pick = (o, keys) => Object.fromEntries(keys.map((k) => [k, o[k]]));
-const effCfg = (c) => (c.own ? c : { ...c, ...pick(ui.be.def, SHARED) });
+const clone = (o) => JSON.parse(JSON.stringify(o));
+const BLOCK_LOAD = { rpe: "0.5", pct: "5", kg: "10" };
+function newGen() {
+  return {
+    blocks: "1", weeks: "6", test: false, cR0: "6", cRd: "-2", bR0: "", bRd: "", cLd: BLOCK_LOAD.rpe,
+    def: { model: "tb", method: "rpe", rDw: "-1", bDw: "", boKg: "-10", boSets: "2", sets: "3", rpeT0: "8", rpeT1: "9.5", rpeB0: "7", rpeB1: "8.5",
+      pctT0: "85", pctT1: "92.5", pctB0: "72.5", pctB1: "82.5", kgStep: "2.5" },
+  };
+}
+function newLift(lift, oneRm) {
+  const e1 = num(oneRm) ?? r25(e1Of(lift));
+  return { lift, one: { "": fmt(e1) }, start: { "": fmt(r25(e1 * 0.8)) }, bw: fmt(bwAt()), custom: false, tmpl: null, over: {}, testMax: "" };
+}
+/** The template an exercise uses: its own once customized, else the shared one. */
+const effTmpl = (L) => (L.custom && L.tmpl ? L.tmpl : ui.be.tmpl);
+const tmplOf = (s) => (s == null ? ui.be.tmpl : ui.be.lifts[s].tmpl);
+const usersOf = (s) => (s == null ? ui.be.lifts.filter((L) => !L.custom) : [ui.be.lifts[s]]);
+/** Adding or removing weeks, blocks or set groups shifts positions, so hand-set weights of those exercises reset. */
+const structChanged = (s) => usersOf(s).forEach((L) => (L.over = {}));
+/** A set line across the template: its kind and variation (e.g. "Back-off|Band"). */
+const lineKey = (g) => `${g.kind}|${modText(g.mods)}`;
+/** Set lines of one block (or the whole template) in order of first appearance. */
+function tmplLines(t, bi = null) {
+  const m = new Map();
+  (bi == null ? t.blocks : [t.blocks[bi]]).forEach((b) => b.weeks.forEach((w) => w.groups.forEach((g) => { if (!m.has(lineKey(g))) m.set(lineKey(g), { key: lineKey(g), kind: g.kind, mods: g.mods ?? [] }); })));
+  return [...m.values()];
+}
+/**
+ * The template as one exercise uses it, without needing its own template: per block and set line it can use another
+ * variation (L.vmods["block:line"] = mods) or leave the line out (= "off"), and it can add set lines of its own with
+ * their own progression per block (L.extra). Extra sets go after the template's, so hand-set weights keep their place.
+ * (Keys without a block came from an earlier version and apply to every block.)
+ */
+function liftT(L) {
+  const t = clone(effTmpl(L)), vm = L.vmods ?? {};
+  t.blocks.forEach((blk, bi) => {
+    blk.weeks.forEach((wk) => wk.groups.forEach((g) => {
+      const v = vm[`${bi}:${lineKey(g)}`] ?? vm[lineKey(g)];
+      if (v === "off") g.sets = 0; else if (Array.isArray(v)) g.mods = [...v];
+    }));
+    (L.extra ?? []).filter((x) => x.method === t.method && (x.bi == null || x.bi === bi)).forEach((x) => blk.weeks.forEach((wk, i, all) =>
+      wk.groups.push({ kind: x.kind, sets: x.sets, reps: Math.max(1, Math.round(x.r0 + i * x.rd)), load: lerp(x.l0, x.l1, i, all.length), mods: [...x.mods] })));
+  });
+  return t;
+}
+const testTarget = (L) => num(L.testMax) || defaultTestTarget({ lift: L.lift, oneRm: L.one?.[""] });
 
+/**
+ * Edit a saved cycle in the builder; saving updates it in place (same cycle, still active, logs untouched).
+ * Test weeks and test targets changed on the cycle card after saving are carried over.
+ */
+function editBlock(id) {
+  const src = db.blocks.find((b) => b.id === id);
+  if (!src?.builder) return;
+  const be = { ...clone(src.builder), name: src.name, start: src.start, editId: src.id, step: 2, scope: null, gform: null, xform: null, vopen: null };
+  const test = hasTest(src);
+  [be.tmpl, ...be.lifts.map((L) => L.tmpl)].filter(Boolean).forEach((t) => (t.test = test));
+  be.lifts.forEach((L) => {
+    const last = src.lifts.find((l) => l.lift === L.lift)?.plan.at(-1);
+    if (last?.test) L.testMax = fmt(last.sets.at(-1).w);
+  });
+  ui.be = be;
+  $("main").scrollTop = 0; render();
+}
 function openBlockBuilder(copyId) {
   const src = copyId ? db.blocks.find((b) => b.id === copyId) : null;
-  const generated = src?.lifts.filter((l) => l.model !== "custom") ?? [];
-  const def = pick(generated[0] ?? defaultCfg("Squat"), SHARED);
-  const lifts = src
-    ? src.lifts.map(({ plan, ...cfg }) => (cfg.model === "custom" ? { ...defaultCfg(cfg.lift), own: false } : { ...cfg, own: SHARED.some((k) => cfg[k] !== def[k]) }))
-    : ["Squat", "Bench Press", "Deadlift"].map((l) => ({ ...defaultCfg(l), own: false }));
-  ui.be = { name: src ? src.name + " (copy)" : "", start: today(), weeks: src ? String(src.weeks - (hasTest(src) ? 1 : 0)) : "6", test: src ? hasTest(src) : false, def, lifts };
+  if (src?.builder) {
+    ui.be = { ...clone(src.builder), name: `${src.name} (copy)`, start: today(), step: 2, scope: null, gform: null };
+  } else if (src) {
+    // Cycles saved before templates existed: rebuild the scheme from their settings and generate a template.
+    const g0 = src.lifts.find((l) => l.model !== "custom" && !l.variant?.length), g = newGen();
+    const srcN = src.blockWeeks ?? src.weeks - (hasTest(src) ? 1 : 0);
+    if (g0) {
+      Object.assign(g.def, Object.fromEntries(SHARED.filter((k) => g0[k] != null).map((k) => [k, g0[k]])));
+      g.def.rDw ??= String(srcN > 1 ? Math.round((num(g0.topR1) - num(g0.topR0)) / (srcN - 1)) : 0);
+      Object.assign(g, { cR0: g0.cR0 || g0.topR0 || "6", cRd: g0.cRd ?? "-2", bR0: g0.bR0 ?? "", bRd: g0.bRd ?? "",
+        cLd: g0.cLm === g.def.method ? g0.cLd ?? BLOCK_LOAD[g.def.method] : BLOCK_LOAD[g.def.method] });
+    }
+    Object.assign(g, { blocks: String(src.blocks ?? 1), weeks: String(srcN), test: hasTest(src) });
+    const names = [...new Set(src.lifts.map((l) => l.lift))];
+    ui.be = { step: 2, name: `${src.name} (copy)`, start: today(), gen: g, tmpl: generateTemplate(g),
+      lifts: names.map((n) => newLift(n, src.lifts.find((l) => l.lift === n && !l.variant?.length)?.oneRm)), scope: null, allEx: false, chart: 0 };
+  } else {
+    ui.be = { step: 1, name: "", start: today(), gen: newGen(), tmpl: null, lifts: ["Squat", "Bench Press", "Deadlift"].map((n) => newLift(n)), scope: null, allEx: false, chart: 0 };
+  }
+  $("main").scrollTop = 0; render();
+}
+function goStep(k, scope = null) {
+  const be = ui.be;
+  if (k > 1 && !be.tmpl) return;
+  Object.assign(be, { step: k, scope: k === 2 ? scope : null, gform: null });
   $("main").scrollTop = 0; render();
 }
 function renderBlockBuilder() {
-  const be = ui.be, n = parseInt(be.weeks) || 0;
-  const unused = mainLifts().filter((l) => !be.lifts.some((c) => c.lift === l));
-  setTop("New block", "Add lifts, preview, then save & activate", `<button class="icon" onclick="ui.be=null;render()">${ic("x")}</button>`);
-  $("main").innerHTML = `
-    <div class="card col">
-      <label class="f">Block name<input value="${esc(be.name)}" placeholder="e.g. Winter strength" onchange="ui.be.name=this.value"></label>
-      <div class="row"><label class="f">Start date<input type="date" value="${be.start}" onchange="ui.be.start=this.value;render()"></label>
-        <label class="f">Weeks<input inputmode="numeric" value="${esc(be.weeks)}" onchange="ui.be.weeks=this.value;render()"></label></div>
-      <div class="muted">Each lift advances one week per training date, starting from the selected date.</div>
-      <label class="chk-item"><input type="checkbox" ${be.test ? "checked" : ""} onchange="ui.be.test=this.checked;render()"> Add test week at the end (singles at 90% · 95% · 100% of target)</label>
-    </div>
-    <div class="card col"><div class="title">Default scheme · all lifts</div>${schemeFields(be.def, "ui.be.def")}</div>
-    ${be.lifts.map((c, i) => liftEditor(c, i, n)).join("")}
-    ${unused.length ? `<select onchange="if(this.value){ui.be.lifts.push({...defaultCfg(this.value),own:false});render()}">
-      <option value="">Add main lift…</option>${unused.map((l) => `<option>${esc(l)}</option>`).join("")}</select>` : ""}
-    <button class="btn" onclick="saveBlock()">Save & set active</button>`;
+  const be = ui.be;
+  if (be.scope != null && !be.lifts[be.scope]?.custom) be.scope = null;
+  const lift = be.step === 2 && be.scope != null ? be.lifts[be.scope].lift : null;
+  setTop(lift ? `${esc(lift)} template` : be.editId ? "Edit cycle" : "New cycle", ["Generate a template from a weekly scheme", "Edit the template · sets, reps, blocks, variations", "Check each exercise's weights, then save"][be.step - 1],
+    `<button class="icon" onclick="ui.be=null;render()">${ic("x")}</button>`);
+  const steps = `<div class="seg steps">${[[1, "① Template"], [2, "② Edit"], [3, "③ Exercises"]].map(([k, l]) =>
+    `<button class="${be.step === k ? "sel" : ""}" ${k > 1 && !be.tmpl ? "disabled" : ""} onclick="goStep(${k})">${l}</button>`).join("")}</div>`;
+  $("main").innerHTML = steps + [beStep1, beStep2, beStep3][be.step - 1]();
 }
-const field = (path, c) => (label, key, mode = "decimal") =>
-  `<label class="f">${label}<input inputmode="${mode}" value="${esc(c[key])}" onchange="${path}.${key}=this.value;render()"></label>`;
-/** Model, reps, load method and its ranges \u2014 used for the default card and for lifts with their own scheme. */
-function schemeFields(c, path) {
-  const f = field(path, c);
-  const seg = (key, opts) => `<div class="seg">${opts.map(([v, l]) => `<button class="${c[key] === v ? "sel" : ""}" onclick="${path}.${key}='${v}';render()">${l}</button>`).join("")}</div>`;
-  const tb = c.model !== "drop";
+/** Flips a number's sign ("" stays ""). */
+const neg = (v) => { const n = num(v); return n == null ? "" : fmt(n === 0 ? 0 : -n); };
+/** ± button for a field that can be negative: phone number keyboards often have no minus key. */
+const signBtn = (expr) => `<button class="sign" type="button" title="Change sign" aria-label="Change sign" onclick="${expr}=neg(${expr});render()">±</button>`;
+/** mode "signed" = may be negative: decimal keyboard plus a ± button. */
+const numInput = (path, key, value, mode, placeholder = "") => {
+  const input = `<input inputmode="${mode === "signed" ? "decimal" : mode}" value="${esc(value)}" ${placeholder ? `placeholder="${esc(placeholder)}"` : ""} onchange="${path}.${key}=this.value;render()">`;
+  return mode === "signed" ? `<div class="sgn">${input}${signBtn(`${path}.${key}`)}</div>` : input;
+};
+const field = (path, c) => (label, key, mode = "decimal") => `<label class="f">${label}${numInput(path, key, c[key], mode)}</label>`;
+/** Like field(), but empty means "same as …" and the placeholder shows that value. */
+const fieldP = (path, c) => (label, key, auto, mode = "numeric") => `<label class="f">${label}${numInput(path, key, c[key] ?? "", mode, auto ?? "")}</label>`;
+
+// ----- ① Template: cycle length, exercises and a weekly scheme that generates the template -----
+function beStep1() {
+  const be = ui.be, g = be.gen, d = g.def, f = field("ui.be.gen", g), fp = fieldP("ui.be.gen", g), fd = field("ui.be.gen.def", d), fpd = fieldP("ui.be.gen.def", d);
+  const n = parseInt(g.weeks) || 0, nb = Math.max(1, parseInt(g.blocks) || 1), total = n * nb + (g.test ? 1 : 0), tb = d.model !== "drop", m = d.method;
+  const seg = (key, opts, extra = () => "") => `<div class="seg">${opts.map(([v, l]) => `<button class="${d[key] === v ? "sel" : ""}" onclick="ui.be.gen.def.${key}='${v}';${extra(v)}render()">${l}</button>`).join("")}</div>`;
+  const cyc = nb > 1 ? "cycle " : "";
   const ranges = {
-    rpe: `<div class="row">${f("Top RPE start", "rpeT0")}${f("→ end", "rpeT1")}</div>${tb ? `<div class="row">${f("Back-off RPE start", "rpeB0")}${f("→ end", "rpeB1")}</div>` : ""}`,
-    pct: `<div class="row">${f("Top % start", "pctT0")}${f("→ end", "pctT1")}</div>${tb ? `<div class="row">${f("Back-off % start", "pctB0")}${f("→ end", "pctB1")}</div>` : ""}`,
-    kg: `<div class="row">${f("+kg / week", "kgStep")}</div>`,
-  }[c.method];
-  return `${seg("model", [["tb", "Top + back-off"], ["drop", "Rep drop"]])}
-    <div class="row">${f(tb ? "Top reps start" : "Reps start", "topR0", "numeric")}${f("→ end", "topR1", "numeric")}${tb ? "" : f("Sets", "sets", "numeric")}</div>
-    ${tb ? `<div class="row">${f("Back-off reps start", "boR0", "numeric")}${f("→ end", "boR1", "numeric")}${f("Back-off sets", "boSets", "numeric")}</div>` : ""}
-    <div class="muted">Load method</div>
-    ${seg("method", [["rpe", "RPE"], ["pct", "% of 1RM"], ["kg", "Weight"]])}
-    ${ranges}`;
+    rpe: `<div class="row">${fd(`Top RPE ${cyc}start`, "rpeT0")}${fd("→ end", "rpeT1")}</div>${tb ? `<div class="row">${fd(`Back-off RPE ${cyc}start`, "rpeB0")}${fd("→ end", "rpeB1")}</div>` : ""}`,
+    pct: `<div class="row">${fd(`Top % ${cyc}start`, "pctT0")}${fd("→ end", "pctT1")}</div>${tb ? `<div class="row">${fd(`Back-off % ${cyc}start`, "pctB0")}${fd("→ end", "pctB1")}</div>` : ""}`,
+    kg: `<div class="row">${fd("+kg / week", "kgStep", "signed")}${tb ? fd("Back-off kg vs top", "boKg", "signed") : ""}</div><div class="muted">Each exercise's start kg is set in step ②.</div>`,
+  }[m];
+  const r0 = num(g.cR0) ?? 5, b0 = num(g.bR0) ?? r0, rd = num(d.rDw) ?? 0, bd = num(d.bDw) ?? rd;
+  const seq = (a, step) => Array.from({ length: Math.min(n, 8) }, (_, i) => Math.max(1, Math.round(a + i * step))).join(" → ") + (n > 8 ? " → …" : "");
+  // Exercises: main lifts by default; "Show all" offers every exercise logged with a weight.
+  const free = (e) => !be.lifts.some((L) => L.lift === e.name);
+  const mainFree = db.exercises.filter((e) => e.main && free(e));
+  const others = be.allEx ? PATTERNS.map((p) => [p, db.exercises.filter((e) => !e.main && free(e) && e.pattern === p && e.measure !== "time" && e.load !== "bw")]).filter(([, l]) => l.length) : [];
+  const opts = (l) => l.map((e) => `<option>${esc(e.name)}</option>`).join("");
+  return `
+    <div class="card col">
+      <label class="f">Cycle name<input value="${esc(be.name)}" placeholder="e.g. Winter strength" onchange="ui.be.name=this.value"></label>
+      <label class="f">Start date<input type="date" value="${be.start}" onchange="ui.be.start=this.value;render()"></label>
+      <div class="row">${f("Blocks", "blocks", "numeric")}${f("Weeks per block", "weeks", "numeric")}</div>
+      <div class="muted">${n > 0 ? `${total} weeks · Each lift advances once per training date. Edit blocks and weeks in step ②.` : ""}</div>
+      <label class="chk-item"><input type="checkbox" ${g.test ? "checked" : ""} onchange="ui.be.gen.test=this.checked;render()"> Test week at the end (singles at 80% · 90% · 100% of target)</label>
+    </div>
+    <div class="card col"><div class="title">Exercises</div>
+      <div class="opt-list">${be.lifts.map((L, i) => `<button class="fchip sel" onclick="removeLift(${i})" title="Remove">${esc(L.lift)}${L.custom ? " · own template" : ""} ${ic("x")}</button>`).join("")}</div>
+      ${mainFree.length || others.length ? `<select onchange="if(this.value)addLift(this.value)"><option value="">${be.allEx ? "Add exercise…" : "Add main lift…"}</option>
+        ${be.allEx ? `${mainFree.length ? `<optgroup label="Main lifts">${opts(mainFree)}</optgroup>` : ""}${others.map(([p, l]) => `<optgroup label="${esc(p)}">${opts(l)}</optgroup>`).join("")}` : opts(mainFree)}</select>` : ""}
+      <label class="chk-item"><input type="checkbox" ${be.allEx ? "checked" : ""} onchange="ui.be.allEx=this.checked;render()"> Show all exercises, not only main lifts</label>
+    </div>
+    <div class="card col"><div class="title">Weekly scheme · every block</div>
+      ${seg("model", [["tb", "Top + back-off"], ["drop", "Rep drop"]])}
+      <div class="row">${f(tb ? "Top start reps" : "Start reps", "cR0", "numeric")}${tb ? fp("Back-off start reps", "bR0", g.cR0) : ""}</div>
+      ${tb ? `<div class="row">${fd("Top reps / week", "rDw", "signed")}${fpd("Back-off reps / week", "bDw", d.rDw, "signed")}${fd("Back-off sets", "boSets", "numeric")}</div>`
+        : `<div class="row">${fd("Reps change / week", "rDw", "signed")}${fd("Sets", "sets", "numeric")}</div>`}
+      <div class="muted">Load method</div>
+      ${seg("method", Object.entries(METHODS).map(([k, [l]]) => [k, l]), (v) => `ui.be.gen.cLd='${BLOCK_LOAD[v]}';`)}
+      ${ranges}
+      ${n > 0 ? `<div class="muted">Block 1 reps · ${tb ? `top ${seq(r0, rd)} · back-off ${seq(b0, bd)}` : seq(r0, rd)}</div>` : ""}
+    </div>
+    ${nb > 1 ? `<div class="card col"><div class="title">Block to block</div>
+      <div class="row">${f(tb ? "Top reps / block" : "Reps / block", "cRd", "signed")}${tb ? fp("Back-off reps / block", "bRd", g.cRd, "signed") : ""}</div>
+      <div class="row">${f(`Load / block (${METHODS[m][2]})`, "cLd", "signed")}</div>
+      ${m !== "kg" && n > 0 ? `<div class="muted">${(tb ? [["T", "Top"], ["B", "Back-off"]] : [["T", ""]]).map(([part, l]) => `${l ? `${l}: ` : ""}${Array.from({ length: nb }, (_, k) =>
+        `${fmt(cycleLoad(g, m, part, k, 0, n))} → ${fmt(cycleLoad(g, m, part, k, n - 1, n))}`).join(" · ")}`).join("<br>")} ${METHODS[m][2]}</div>
+        ${(() => { const sp = (num(d[`${m}T1`]) ?? 0) - (num(d[`${m}T0`]) ?? 0) - (nb - 1) * (num(g.cLd) ?? 0); return sp < 0 ? `<div class="muted" style="color:var(--amber)">Load / block is larger than the range allows — each block goes down inside.</div>` : ""; })()}` : ""}
+      <div class="muted">Each block can follow a different pattern in step ②.</div></div>` : ""}
+    <button class="btn" onclick="generateNow()">Generate template →</button>`;
 }
-function liftEditor(c, i, n) {
-  const path = `ui.be.lifts[${i}]`, eff = effCfg(c), f = field(path, c), tb = eff.model !== "drop";
-  return `<div class="card col">
-    <div class="row"><b class="grow" style="font-size:18px">${esc(c.lift)}</b><button class="icon" onclick="ui.be.lifts.splice(${i},1);render()">${ic("trash")}</button></div>
-    <label class="chk-item"><input type="checkbox" ${c.own ? "checked" : ""} onchange="toggleOwnScheme(${i}, this.checked)"> Different from default scheme</label>
-    ${c.own ? schemeFields(c, path) : `<div class="muted">${modelLabel(eff)} · ${eff.model === "drop" ? `${eff.topR0}→${eff.topR1} reps` : `top ${eff.topR0}→${eff.topR1}, back-off ${eff.boR0}→${eff.boR1}`}</div>`}
-    <div class="row">${f("1RM kg", "oneRm")}${eff.method === "kg" ? f(tb ? "Top start kg" : "Start kg", "kgT0") + (tb ? f("Back-off start kg", "kgB0") : "") : ""}</div>
-    ${exByName(c.lift)?.bw ? `<div class="row">${f("Bodyweight kg", "bw")}<div class="muted grow">1RM is added load: (0.9·BW + kg) × % − 0.9·BW</div></div>` : ""}
-    ${n > 0 ? planTable(eff, builderPlan(eff, n), 0, i, `${path}.testMax=this.value;render()`) : ""}
-    ${n > 0 ? `<div class="muted">Tap a weight to set it yourself.</div>` : ""}
-  </div>`;
+function addLift(name) { ui.be.lifts.push(newLift(name)); render(); }
+function removeLift(i) {
+  const L = ui.be.lifts[i];
+  if (L.custom && !confirm(`Remove ${L.lift} and its own template?`)) return;
+  ui.be.lifts.splice(i, 1); ui.be.chart = 0; render();
 }
-function toggleOwnScheme(i, on) {
-  const c = ui.be.lifts[i];
-  if (on) Object.assign(c, pick(ui.be.def, SHARED));
-  c.own = on;
+function generateNow() {
+  const be = ui.be;
+  if (!be.lifts.length) return alert("Add at least one exercise.");
+  if (!(parseInt(be.gen.weeks) > 0)) return alert("Weeks per block must be a number.");
+  if (be.tmpl && !confirm("Replace the shared template? Your edits in step ② are lost (customized exercises keep theirs).")) return;
+  be.tmpl = generateTemplate(be.gen);
+  be.lifts.forEach((L) => { if (!L.custom) L.over = {}; });
+  goStep(2);
+}
+
+// ----- ② Edit: blocks (pattern, weeks), set groups (sets × reps @ load, variation) and 1RMs -----
+const S_ = (s) => (s == null ? "null" : s);
+/** Variations offered in the template: every variation of its exercises, plus any already used. */
+function varChoices(s) {
+  const used = tmplOf(s).blocks.flatMap((b) => b.weeks.flatMap((w) => w.groups.flatMap((g) => g.mods ?? [])));
+  return [...new Set([...usersOf(s).flatMap((L) => variationsOf(L.lift)), ...used])];
+}
+/** Variation combinations used in a template: [key, mods], standard first. */
+function usedMods(t) {
+  const m = new Map([["", []]]);
+  t.blocks.forEach((b) => b.weeks.forEach((w) => w.groups.forEach((g) => m.set(modText(g.mods), g.mods ?? []))));
+  return [...m];
+}
+function beStep2() {
+  const be = ui.be, s = be.scope, t = tmplOf(s), S = S_(s), users = usersOf(s);
+  const custom = be.lifts.filter((L) => L.custom).map((L) => L.lift);
+  const head = s == null
+    ? `<div class="card col"><div class="title">Shared template</div>
+        <div class="muted">${users.length ? `Used by ${users.map((L) => esc(L.lift)).join(", ")}.` : "Every exercise has its own template."}${custom.length ? ` Own templates (edit in ③): ${custom.map(esc).join(", ")}.` : ""}</div>
+        <div class="muted">Tap any number to change it. Weights are worked out per exercise in step ③.</div></div>`
+    : `<div class="card col"><div class="title">${esc(be.lifts[s].lift)} only</div>
+        <div class="muted">Changes here apply only to ${esc(be.lifts[s].lift)}.</div>
+        <button class="btn-o sm" style="align-self:flex-start" onclick="goStep(3)">← Back to exercises</button></div>`;
+  return `${head}${oneTable(t, s)}
+    ${t.blocks.map((blk, bi) => blockEditor(t, blk, bi, s)).join("")}
+    <button class="btn-o" style="text-align:center" onclick="addBlock(${S})">${ic("plus")} Add block</button>
+    <label class="chk-item"><input type="checkbox" ${t.test ? "checked" : ""} onchange="tmplOf(${S}).test=this.checked;render()"> Test week at the end (singles at 80% · 90% · 100% of target)</label>
+    <button class="btn" onclick="goStep(3)">Continue to exercises →</button>`;
+}
+/** 1RM (start kg for the kg method) of each exercise for standard sets and every variation the template uses. */
+function oneTable(t, s) {
+  const be = ui.be, idx = s == null ? be.lifts.map((_, i) => i).filter((i) => !be.lifts[i].custom) : [s];
+  if (!idx.length) return "";
+  const kg = t.method === "kg", mods = usedMods(t), anyBw = idx.some((i) => exByName(be.lifts[i].lift)?.bw);
+  const cell = (i, [key, m]) => {
+    const L = be.lifts[i], map = (kg ? L.start : L.one) ?? {};
+    if (!liftOk(L, { mods: m })) return `<td class="muted">n/a</td>`;
+    const auto = key ? fmt(oneFor(t, { ...L, [kg ? "start" : "one"]: { "": map[""] } }, m)) : "";
+    return `<td><input class="ov" inputmode="decimal" value="${esc(map[key] ?? "")}" placeholder="${esc(auto)}" onchange="setOne(${i},${q(key)},this.value)"></td>`;
+  };
+  return `<div class="card col"><div class="title">${kg ? "Start kg" : "1RM"} · per exercise and variation</div>
+    <div class="mwrap"><table class="hist fit"><tr><th>Exercise</th>${mods.map(([key]) => `<th>${key ? esc(key) : "Standard"}</th>`).join("")}${anyBw ? "<th>BW</th>" : ""}</tr>
+    ${idx.map((i) => `<tr><td><b>${esc(be.lifts[i].lift)}</b></td>${mods.map((m) => cell(i, m)).join("")}
+      ${anyBw ? `<td>${exByName(be.lifts[i].lift)?.bw ? `<input class="ov" inputmode="decimal" value="${esc(be.lifts[i].bw)}" onchange="ui.be.lifts[${i}].bw=this.value;render()">` : ""}</td>` : ""}</tr>`).join("")}
+    </table></div>
+    ${mods.length > 1 ? `<div class="muted">Empty variation = ${kg ? "the standard start kg" : "best logged e1RM for that variation, else the standard 1RM"} (shown faint). n/a = not a variation of that exercise; those sets are skipped.</div>` : ""}
+    ${anyBw ? `<div class="muted">Bodyweight lifts: 1RM is added load, (0.9·BW + kg).</div>` : ""}</div>`;
+}
+function setOne(i, key, value) {
+  const L = ui.be.lifts[i], map = effTmpl(L).method === "kg" ? (L.start ||= {}) : (L.one ||= {});
+  const v = String(value).trim();
+  if (v === "" && key) delete map[key]; else map[key] = v;
   render();
 }
-const builderPlan = (c, n) => generateLift(c, n).concat(ui.be.test ? [testWeek(c.lift, num(c.testMax) || defaultTestTarget(c))] : []);
+function blockEditor(t, blk, bi, s) {
+  const S = S_(s), gf = ui.be.gform;
+  return `<div class="card col tblk">
+    <div class="row"><b class="grow" style="font-size:16px">Block ${bi + 1}</b><span class="muted">${blk.weeks.length} week${blk.weeks.length === 1 ? "" : "s"}</span>
+      <button class="icon" title="Duplicate block" aria-label="Duplicate block" onclick="copyBlock(${S},${bi})">${ic("copy")}</button>
+      ${t.blocks.length > 1 ? `<button class="icon" title="Remove block" aria-label="Remove block" onclick="removeBlock(${S},${bi})">${ic("trash")}</button>` : ""}</div>
+    <div class="seg">${[["tb", "Top + back-off"], ["drop", "Rep drop"]].map(([m, l]) => `<button class="${blk.model === m ? "sel" : ""}" onclick="setBlockModel(${S},${bi},'${m}')">${l}</button>`).join("")}</div>
+    ${blockVars(t, bi, s)}
+    ${blk.weeks.map((wk, wi) => `<div class="twk"><div class="row"><span class="title grow">Week ${wi + 1}</span>
+        <button class="btn-t sm" onclick="addGroup(${S},${bi},${wi})">${ic("plus")} Sets</button>
+        <button class="icon" title="Duplicate week" aria-label="Duplicate week" onclick="copyWeek(${S},${bi},${wi})">${ic("copy")}</button>
+        ${blk.weeks.length > 1 ? `<button class="icon" title="Remove week" aria-label="Remove week" onclick="removeWeek(${S},${bi},${wi})">${ic("trash")}</button>` : ""}</div>
+      ${wk.groups.map((g, gi) => groupRow(t, g, s, bi, wi, gi)).join("") || `<div class="muted">No sets — rest week.</div>`}</div>`).join("")}
+    <div class="row wrap"><button class="btn-t sm" onclick="addWeek(${S},${bi})">${ic("plus")} Week</button><span class="grow"></span>
+      <button class="btn-t sm" onclick="openGForm(${S},${bi})">${ic("plus")} Sets to every week…</button></div>
+    ${gf && gf.s === s && gf.bi === bi ? gformCard(t, s) : ""}
+  </div>`;
+}
+function groupRow(t, g, s, bi, wi, gi) {
+  const S = S_(s), [, pre, unit] = METHODS[t.method], at = `${S},${bi},${wi},${gi}`;
+  const inp = (k, cls, mode) => `<input class="${cls}" inputmode="${mode}" value="${fmt(g[k])}" onchange="setG(${at},'${k}',this.value)">`;
+  return `<div class="tg-row"><button class="kindbtn" title="Set type" onclick="cycleKind(${at})">${kindLabel(g.kind)}</button>
+      ${inp("sets", "n-in", "numeric")}<span class="muted">×</span>${inp("reps", "n-in", "numeric")}
+      <span class="muted">${pre}</span>${inp("load", "l-in", "decimal")}${t.method === "kg" ? `<button class="sign" type="button" title="Change sign" aria-label="Change sign" onclick="setG(${at},'load',neg(grp(${at}).load))">±</button>` : ""}<span class="muted u">${unit}</span>
+      <span class="tg-mods">${g.mods?.length ? esc(modText(g.mods)) : ""}</span>
+      <button class="icon" title="Remove sets" aria-label="Remove sets" onclick="removeGroup(${at})">${ic("x")}</button></div>`;
+}
+const grp = (s, bi, wi, gi) => tmplOf(s).blocks[bi].weeks[wi].groups[gi];
+const dropOver = (s, bi, wi, gi) => usersOf(s).forEach((L) => delete L.over?.[`${bi}-${wi}-${gi}`]);
+function setG(s, bi, wi, gi, key, value) {
+  const v = num(value);
+  if (v != null && (key === "load" || v >= (key === "sets" ? 0 : 1))) { grp(s, bi, wi, gi)[key] = key === "load" ? v : Math.round(v); dropOver(s, bi, wi, gi); }
+  render();
+}
+function cycleKind(s, bi, wi, gi) {
+  const g = grp(s, bi, wi, gi), k = KINDS.findIndex(([v]) => v === g.kind);
+  g.kind = KINDS[(k + 1) % KINDS.length][0];
+  render();
+}
+/** Variations are set per block: one row per set line (top, back-off, …), applied to every week of the block. */
+function blockVars(t, bi, s) {
+  const S = S_(s), vars = varChoices(s), lines = tmplLines(t, bi);
+  if (!lines.length) return "";
+  return `<div class="bvars"><div class="muted">Variations · whole block</div>
+    ${lines.map((l) => `<div class="row wrap" style="gap:6px"><span class="bv-name">${kindLabel(l.kind)}</span>
+      ${vars.map((v) => `<button class="fchip ${l.mods.includes(v) ? "sel" : ""}" onclick="toggleBlockMod(${S},${bi},${q(l.key)},${q(v)})">${esc(v)}</button>`).join("")
+        || `<span class="muted">No variations — add them in Splits → Exercises.</span>`}</div>`).join("")}</div>`;
+}
+function toggleBlockMod(s, bi, key, v) {
+  const name = usersOf(s)[0]?.lift;
+  tmplOf(s).blocks[bi].weeks.forEach((wk, wi) => wk.groups.forEach((g, gi) => {
+    if (lineKey(g) !== key) return;
+    g.mods = toggled(g.mods, v, name);
+    dropOver(s, bi, wi, gi);
+  }));
+  render();
+}
+function edit(s, fn) { fn(tmplOf(s)); structChanged(s); render(); }
+const blankGroup = (t, model) => ({ kind: model === "drop" ? "Set" : "Back-off", sets: 1, reps: 5, load: { rpe: 7, pct: 70, kg: 0 }[t.method], mods: [] });
+function addGroup(s, bi, wi) {
+  edit(s, (t) => { const blk = t.blocks[bi], gs = blk.weeks[wi].groups, last = gs.at(-1); gs.push(last ? { ...clone(last), kind: last.kind === "TOP" ? "Back-off" : last.kind } : blankGroup(t, blk.model)); });
+}
+function removeGroup(s, bi, wi, gi) { edit(s, (t) => t.blocks[bi].weeks[wi].groups.splice(gi, 1)); }
+function addWeek(s, bi) { edit(s, (t) => { const w = t.blocks[bi].weeks; w.push(clone(w.at(-1) ?? { groups: [] })); }); }
+function copyWeek(s, bi, wi) { edit(s, (t) => { const w = t.blocks[bi].weeks; w.splice(wi + 1, 0, clone(w[wi])); }); }
+function removeWeek(s, bi, wi) { edit(s, (t) => t.blocks[bi].weeks.splice(wi, 1)); }
+function copyBlock(s, bi) { edit(s, (t) => t.blocks.splice(bi + 1, 0, clone(t.blocks[bi]))); }
+function removeBlock(s, bi) {
+  if (!confirm(`Remove block ${bi + 1}?`)) return;
+  edit(s, (t) => t.blocks.splice(bi, 1));
+}
+/** The next block continues the step-① scheme (reps and load change per block) with the last block's pattern and length. */
+function addBlock(s) {
+  edit(s, (t) => { const last = t.blocks.at(-1); t.blocks.push(genBlock(ui.be.gen, t.blocks.length, last?.model, last?.weeks.length, t.method)); });
+}
+/** Switching a block's pattern regenerates its weeks from the scheme; variation and extra sets stay. */
+function setBlockModel(s, bi, model) {
+  const blk = tmplOf(s).blocks[bi];
+  if (blk.model === model || !confirm(`Make block ${bi + 1} ${model === "drop" ? "rep drop" : "top + back-off"}? Its top and back-off sets are generated again; variation and extra sets stay.`)) return;
+  edit(s, (t) => {
+    const fresh = genBlock(ui.be.gen, bi, model, blk.weeks.length, t.method);
+    t.blocks[bi] = { model, weeks: fresh.weeks.map((wk, wi) => ({ groups: [...wk.groups, ...(blk.weeks[wi]?.groups ?? []).filter((g) => g.mods?.length || g.kind === "Extra")] })) };
+  });
+}
+// "Sets to every week": a set group with its own progression (start reps + change per week, load start → end).
+function openGForm(s, bi) {
+  const t = tmplOf(s);
+  ui.be.gform = { s, bi, kind: "Back-off", mods: [], sets: "2", r0: "5", rd: "0", l0: { rpe: "7", pct: "70", kg: "-20" }[t.method], l1: { rpe: "8", pct: "77.5", kg: "-10" }[t.method], all: false };
+  render();
+}
+function gformCard(t, s) {
+  const gf = ui.be.gform, f = field("ui.be.gform", gf), [, , unit] = METHODS[t.method], vars = varChoices(s);
+  return `<div class="gform col">
+    <div class="title">Add sets to every week · own progression</div>
+    <div class="seg">${[["Back-off", "Back-off sets"], ["Extra", "Extra sets"]].map(([k, l]) => `<button class="${gf.kind === k ? "sel" : ""}" onclick="ui.be.gform.kind='${k}';render()">${l}</button>`).join("")}</div>
+    <div class="muted">Variation (combine any, none = standard)</div>
+    <div class="row wrap" style="gap:6px">${vars.map((v) => `<button class="fchip ${gf.mods.includes(v) ? "sel" : ""}" onclick="ui.be.gform.mods=toggled(ui.be.gform.mods,${q(v)},usersOf(ui.be.gform.s)[0]?.lift);render()">${esc(v)}</button>`).join("") || `<span class="muted">No variations yet.</span>`}</div>
+    <div class="row">${f("Sets", "sets", "numeric")}${f("Start reps", "r0", "numeric")}${f("Reps / week", "rd", "signed")}</div>
+    <div class="row">${f(`Load start (${unit})`, "l0", "signed")}${f("→ end", "l1", "signed")}</div>
+    <label class="chk-item"><input type="checkbox" ${gf.all ? "checked" : ""} onchange="ui.be.gform.all=this.checked"> Add to every block</label>
+    <div class="row"><span class="grow"></span><button class="btn-t" onclick="ui.be.gform=null;render()">Cancel</button><button class="btn sm" onclick="applyGForm()">Add</button></div></div>`;
+}
+function applyGForm() {
+  const gf = ui.be.gform, sets = parseInt(gf.sets), r0 = num(gf.r0), rd = num(gf.rd) ?? 0, l0 = num(gf.l0), l1 = num(gf.l1) ?? l0;
+  if (!(sets > 0) || !(r0 >= 1) || l0 == null) return alert("Enter sets, start reps and a start load.");
+  edit(gf.s, (t) => (gf.all ? t.blocks : [t.blocks[gf.bi]]).forEach((blk) => blk.weeks.forEach((wk, i, all) =>
+    wk.groups.push({ kind: gf.kind, sets, reps: Math.max(1, Math.round(r0 + i * rd)), load: lerp(l0, l1, i, all.length), mods: [...gf.mods] }))));
+  ui.be.gform = null; render();
+}
+
+// ----- ③ Exercises: each exercise's weights; customize to give it its own template -----
+function beStep3() {
+  const be = ui.be;
+  if (!be.lifts.length) return `<div class="card muted">No exercises — add some in step ①.</div>`;
+  const ci = Math.min(be.chart || 0, be.lifts.length - 1), L = be.lifts[ci], t = liftT(L);
+  const chips = be.lifts.length > 1 ? `<div class="row wrap">${be.lifts.map((x, i) =>
+    `<button class="fchip ${i === ci ? "sel" : ""}" onclick="ui.be.chart=${i};render()">${esc(x.lift)}</button>`).join("")}</div>` : "";
+  return `<div class="card col">${chips}<div class="row"><span class="muted grow">${esc(L.lift)} · first set by week</span>
+      <span class="muted"><span class="lime">━</span> kg${t.method === "kg" ? "" : " · % of 1RM"} &nbsp; ▮ reps</span></div>
+      ${stairsChart({ lift: L.lift, oneRm: L.one?.[""], bw: L.bw }, liftPlan(t, L), t.method !== "kg")}</div>
+    ${be.lifts.map((x, i) => liftCard(x, i)).join("")}
+    <button class="btn" onclick="saveBlock()">${be.editId ? "Save changes" : "Save & set active"}</button>`;
+}
+function liftCard(L, i) {
+  const t = liftT(L), W = liftWeights(t, L), kg = t.method === "kg", bw = liftBw(L);
+  const anyOver = Object.keys(L.over ?? {}).length > 0;
+  const pct = (g, w) => { const one = oneFor(t, L, g.mods); return kg || !(one + bw > 0) ? "" : `${Math.round(((w + bw) / (one + bw)) * 1000) / 10}%`; };
+  const rows = t.blocks.map((blk, bi) => `${t.blocks.length > 1 ? `<tr class="blk-row"><td colspan="3">Block ${bi + 1} · ${blk.model === "drop" ? "rep drop" : "top + back-off"}</td></tr>` : ""}
+    ${blk.weeks.map((wk, wi) => {
+      const gs = wk.groups.map((g, gi) => [g, gi]).filter(([g]) => liftOk(L, g) && parseInt(g.sets) > 0);
+      return `<tr><td>${wi + 1}</td><td class="mono">${gs.map(([g, gi]) => `<div class="wline">${g.sets}x${g.reps}x<input class="ov ${L.over?.[`${bi}-${wi}-${gi}`] != null ? "edited" : ""}" inputmode="decimal" value="${fmt(W[bi][wi][gi])}" onchange="setOver(${i},'${bi}-${wi}-${gi}',this.value)">${modTag(g.mods)}</div>`).join("") || "–"}</td>
+        <td class="mono muted">${gs.map(([g, gi]) => `<div class="wline">${pct(g, W[bi][wi][gi])}</div>`).join("")}</td></tr>`;
+    }).join("")}`).join("");
+  const test = t.test ? (() => { const tw = testWeek(L.lift, testTarget(L), bw); return `<tr class="test-row"><td>T</td><td class="mono" colspan="2">${tw.sets.slice(0, -1).map(setText).join(" · ")} · 1x<input class="ov" inputmode="decimal" value="${fmt(tw.sets.at(-1).w)}" onchange="ui.be.lifts[${i}].testMax=this.value;render()"></td></tr>`; })() : "";
+  const live = { blocks: t.blocks.map((b) => ({ weeks: b.weeks.map((w) => ({ groups: w.groups.filter((g) => parseInt(g.sets) > 0) })) })) };
+  const mods = usedMods(live).filter(([, m]) => liftOk(L, { mods: m })), map = (kg ? L.start : L.one) ?? {};
+  return `<div class="card col">
+    <div class="row"><b class="grow" style="font-size:18px">${esc(L.lift)}</b>${L.custom ? '<span class="badge sm">OWN TEMPLATE</span>' : ""}
+      <button class="icon" title="Remove exercise" aria-label="Remove exercise" onclick="removeLift(${i})">${ic("trash")}</button></div>
+    <div class="row wrap">${mods.map(([key, m]) => `<label class="f one-f">${key ? esc(key) : kg ? "Start kg" : "1RM kg"}<input inputmode="decimal" value="${esc(map[key] ?? "")}"
+      placeholder="${key ? esc(fmt(oneFor(t, { ...L, [kg ? "start" : "one"]: { "": map[""] } }, m))) : ""}" onchange="setOne(${i},${q(key)},this.value)"></label>`).join("")}
+      ${bw ? `<label class="f one-f">Bodyweight<input inputmode="decimal" value="${esc(L.bw)}" onchange="ui.be.lifts[${i}].bw=this.value;render()"></label>` : ""}</div>
+    ${bw ? `<div class="muted">Bodyweight lift: weights are added kg and 1RM is added kg. Load = (1RM + 0.9 × BW) × % − 0.9 × BW, with 0.9 × ${esc(fmt(num(L.bw) ?? bwAt()))} = ${fmt(Math.round(bw * 10) / 10)} kg. % is of the total (added kg + 0.9 × BW).</div>` : ""}
+    <label class="chk-item"><input type="checkbox" ${L.custom ? "checked" : ""} onchange="setCustom(${i},this.checked)"> Make this exercise different (own template)</label>
+    ${L.custom ? `<button class="btn-o sm" style="align-self:flex-start" onclick="goStep(2,${i})">Edit ${esc(L.lift)} template →</button>` : ""}
+    ${liftLines(L, i)}
+    <div class="plan-tbl"><div class="row"><span class="muted grow">${METHODS[t.method][0]} · tap a weight to set it yourself</span>
+      ${anyOver ? `<button class="btn-t sm" onclick="ui.be.lifts[${i}].over={};render()">Reset weights</button>` : ""}</div>
+      <table class="hist fit"><tr><th>Wk</th><th>Sets</th><th>${kg ? "" : "%"}</th></tr>${rows}${test}</table></div>
+  </div>`;
+}
+/** ③ Per exercise: change, add or remove variations of each set line (top, back-off, …) without its own template. */
+function liftLines(L, i) {
+  const t = effTmpl(L), vm = L.vmods ?? {}, open = ui.be.vopen === i;
+  const changed = Object.keys(vm).length + (L.extra?.length ?? 0);
+  const head = `<button class="btn-t sm pool-btn" onclick="ui.be.vopen=${open ? "null" : i};ui.be.xform=null;render()">Sets & variations per block${changed ? ` · ${changed} change${changed > 1 ? "s" : ""}` : ""} ${chev(open)}</button>`;
+  if (!open) return head;
+  const everyBlock = (L.extra ?? []).map((x, k) => [x, k]).filter(([x]) => x.bi == null);
+  return `${head}<div class="col vbox">
+    <div class="muted">Only for ${esc(L.lift)}, block by block. Variation sets use their own 1RM above.</div>
+    ${t.blocks.map((_, bi) => liftBlockLines(L, i, t, bi)).join("")}
+    ${everyBlock.length ? `<div class="vblock col"><div class="title">Every block</div>${everyBlock.map(([x, k]) => extraRow(L, i, t, x, k)).join("")}</div>` : ""}</div>`;
+}
+function liftBlockLines(L, i, t, bi) {
+  const vm = L.vmods ?? {}, vars = variationsOf(L.lift);
+  const lines = tmplLines(t, bi).map((l) => {
+    const v = vm[`${bi}:${l.key}`] ?? vm[l.key], off = v === "off", cur = Array.isArray(v) ? v : l.mods;
+    const chips = [...new Set([...vars, ...cur])].map((x) => `<button class="fchip ${cur.includes(x) ? "sel" : ""}" ${off ? "disabled" : ""} onclick="setLineMod(${i},${bi},${q(l.key)},${q(x)})">${esc(x)}</button>`).join("");
+    return `<div class="vline ${off ? "off" : ""}"><div class="row"><b class="grow">${kindLabel(l.kind)}${l.mods.length ? ` <span class="mods">${esc(modText(l.mods))} in template</span>` : ""}</b>
+        <button class="btn-t sm ${off ? "" : "red"}" onclick="toggleLineOff(${i},${bi},${q(l.key)})">${off ? "Add back" : "Remove"}</button></div>
+      ${off ? `<div class="muted">Left out in block ${bi + 1}.</div>` : `<div class="row wrap" style="gap:6px">${chips || `<span class="muted">${esc(L.lift)} has no variations — add them in Splits → Exercises.</span>`}</div>`}</div>`;
+  }).join("");
+  const extras = (L.extra ?? []).map((x, k) => [x, k]).filter(([x]) => x.bi === bi).map(([x, k]) => extraRow(L, i, t, x, k)).join("");
+  const xf = ui.be.xform;
+  return `<div class="vblock col"><div class="title">Block ${bi + 1}</div>${lines}${extras}
+    ${xf?.i === i && xf.bi === bi ? xformCard(L, i, t) : `<button class="btn-t sm" style="align-self:flex-start" onclick="openXForm(${i},${bi})">${ic("plus")} Add sets to block ${bi + 1}</button>`}</div>`;
+}
+function extraRow(L, i, t, x, k) {
+  return `<div class="vline"><div class="row"><span class="grow"><b>${kindLabel(x.kind)}</b> ${x.mods.length ? `<span class="mods">${esc(modText(x.mods))}</span>` : "std"}
+      <span class="muted">· ${x.sets}×${fmt(x.r0)}${x.rd ? ` (${x.rd > 0 ? "+" : ""}${fmt(x.rd)}/wk)` : ""} · ${fmt(x.l0)}→${fmt(x.l1)} ${METHODS[t.method][2]}${x.method !== t.method ? " · other load method, not used" : ""}</span></span>
+      <button class="icon" title="Remove" aria-label="Remove" onclick="ui.be.lifts[${i}].extra.splice(${k},1);render()">${ic("x")}</button></div></div>`;
+}
+function setLineMod(i, bi, key, v) {
+  const L = ui.be.lifts[i], vm = (L.vmods ||= {}), k = `${bi}:${key}`;
+  const base = tmplLines(effTmpl(L), bi).find((l) => l.key === key)?.mods ?? [];
+  const cur = vm[k] ?? vm[key];
+  const next = toggled(Array.isArray(cur) ? cur : base, v, L.lift);
+  // An all-blocks setting from an earlier version is split up, so this block can differ from the others.
+  if (vm[key] != null) { effTmpl(L).blocks.forEach((_, b) => { if (b !== bi) vm[`${b}:${key}`] ??= vm[key]; }); delete vm[key]; }
+  if (modText(next) === modText(base)) delete vm[k]; else vm[k] = next;
+  L.over = {}; render();
+}
+function toggleLineOff(i, bi, key) {
+  const L = ui.be.lifts[i], vm = (L.vmods ||= {}), k = `${bi}:${key}`;
+  if (vm[key] != null) { effTmpl(L).blocks.forEach((_, b) => { if (b !== bi) vm[`${b}:${key}`] ??= vm[key]; }); vm[k] ??= vm[key]; delete vm[key]; }
+  if (vm[k] === "off") delete vm[k]; else vm[k] = "off";
+  render();
+}
+function openXForm(i, bi) {
+  const m = effTmpl(ui.be.lifts[i]).method;
+  ui.be.xform = { i, bi, kind: "Back-off", mods: [], sets: "2", r0: "5", rd: "0", l0: { rpe: "7", pct: "70", kg: "-20" }[m], l1: { rpe: "8", pct: "77.5", kg: "-10" }[m] };
+  render();
+}
+function xformCard(L, i, t) {
+  const xf = ui.be.xform, f = field("ui.be.xform", xf), [, , unit] = METHODS[t.method];
+  return `<div class="gform col">
+    <div class="title">Add sets to block ${xf.bi + 1} · ${esc(L.lift)} only</div>
+    <div class="seg">${[["Back-off", "Back-off sets"], ["Extra", "Extra sets"]].map(([k, l]) => `<button class="${xf.kind === k ? "sel" : ""}" onclick="ui.be.xform.kind='${k}';render()">${l}</button>`).join("")}</div>
+    <div class="row wrap" style="gap:6px">${variationsOf(L.lift).map((v) => `<button class="fchip ${xf.mods.includes(v) ? "sel" : ""}" onclick="ui.be.xform.mods=toggled(ui.be.xform.mods,${q(v)},${q(L.lift)});render()">${esc(v)}</button>`).join("") || `<span class="muted">No variations — these will be standard sets.</span>`}</div>
+    <div class="row">${f("Sets", "sets", "numeric")}${f("Start reps", "r0", "numeric")}${f("Reps / week", "rd", "signed")}</div>
+    <div class="row">${f(`Load start (${unit})`, "l0", "signed")}${f("→ end", "l1", "signed")}</div>
+    <div class="row"><span class="grow"></span><button class="btn-t" onclick="ui.be.xform=null;render()">Cancel</button><button class="btn sm" onclick="applyXForm()">Add</button></div></div>`;
+}
+function applyXForm() {
+  const xf = ui.be.xform, L = ui.be.lifts[xf.i], sets = parseInt(xf.sets), r0 = num(xf.r0), l0 = num(xf.l0);
+  if (!(sets > 0) || !(r0 >= 1) || l0 == null) return alert("Enter sets, start reps and a start load.");
+  (L.extra ||= []).push({ kind: xf.kind, mods: [...xf.mods], sets, r0, rd: num(xf.rd) ?? 0, l0, l1: num(xf.l1) ?? l0, bi: xf.bi, method: effTmpl(L).method });
+  ui.be.xform = null; render();
+}
+function setOver(i, key, value) {
+  const L = ui.be.lifts[i], v = num(value);
+  L.over ||= {};
+  if (v == null) delete L.over[key]; else L.over[key] = v;
+  render();
+}
+function setCustom(i, on) {
+  const L = ui.be.lifts[i];
+  if (on) { L.custom = true; L.tmpl = clone(ui.be.tmpl); L.over = {}; return goStep(2, i); }
+  if (!confirm(`Use the shared template for ${L.lift} again? Its own template is discarded.`)) return render();
+  Object.assign(L, { custom: false, tmpl: null, over: {} });
+  render();
+}
+/** First set per week: reps as bars, kg as a line broken at each block, labelled with kg (and % of 1RM). */
+function stairsChart(cfg, plan, showPct = true) {
+  const weeks = plan.filter((wk) => !wk.test && wk.sets.length);
+  if (!weeks.length) return "";
+  const W = 360, H = 190, padX = 8, top = 34, bottom = 22, n = weeks.length, bw = (W - 2 * padX) / n;
+  const reps = weeks.map((wk) => wk.sets[0].reps), kg = weeks.map((wk) => wk.sets[0].w);
+  const maxR = Math.max(...reps), lo = Math.min(...kg), hi = Math.max(...kg), span = hi - lo || 1;
+  const yR = (v) => H - bottom - (v / maxR) * (H - bottom - top) * 0.35;
+  const yK = (v) => top + (1 - (v - lo) / span) * (H - bottom - top) * 0.5;
+  const x = (i) => padX + i * bw + bw / 2, fs = n > 16 ? 7 : 9, labelAll = n <= 16;
+  let out = "";
+  weeks.forEach((wk, i) => {
+    out += `<rect x="${padX + i * bw + 1.5}" y="${yR(reps[i])}" width="${bw - 3}" height="${H - bottom - yR(reps[i])}" rx="2" fill="var(--sx)"/>
+      <text x="${x(i)}" y="${H - bottom - 4}" font-size="${fs}" fill="var(--t2)" text-anchor="middle">${reps[i]}</text>`;
+  });
+  const groups = [];
+  weeks.forEach((wk, i) => (groups.at(-1)?.block === wk.block ? groups.at(-1).idx.push(i) : groups.push({ block: wk.block, idx: [i] })));
+  groups.forEach(({ block, idx }, b) => {
+    const x0 = padX + idx[0] * bw, x1 = padX + (idx.at(-1) + 1) * bw;
+    if (b) out += `<line x1="${x0}" x2="${x0}" y1="${top - 10}" y2="${H - bottom}" stroke="var(--o)" stroke-dasharray="3 3"/>`;
+    out += `<polyline fill="none" stroke="var(--lime)" stroke-width="2" points="${idx.map((i) => `${x(i).toFixed(1)},${yK(kg[i]).toFixed(1)}`).join(" ")}"/>`;
+    if (groups.length > 1) out += `<text x="${(x0 + x1) / 2}" y="${H - 6}" font-size="10" fill="var(--t2)" text-anchor="middle">Block ${block}</text>`;
+    idx.forEach((i, j) => {
+      out += `<circle cx="${x(i)}" cy="${yK(kg[i])}" r="2.5" fill="var(--lime)"/>`;
+      if (labelAll || j === 0 || j === idx.length - 1) {
+        out += `<text x="${x(i)}" y="${yK(kg[i]) - (showPct ? 15 : 6)}" font-size="${fs}" fill="var(--t)" text-anchor="middle">${fmt(kg[i])}</text>`;
+        if (showPct) out += `<text x="${x(i)}" y="${yK(kg[i]) - 6}" font-size="${fs}" fill="var(--lime)" text-anchor="middle">${Math.round(shareOf(cfg, kg[i]) * 100)}%</text>`;
+      }
+    });
+  });
+  return `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img">${out}</svg>`;
+}
 function saveBlock() {
-  const be = ui.be, n = parseInt(be.weeks);
-  if (!be.name.trim()) return alert("Give the block a name.");
-  if (!(n > 0)) return alert("Weeks must be a number.");
-  if (!be.lifts.length) return alert("Add at least one lift.");
+  const be = ui.be;
+  if (!be.name.trim()) { goStep(1); return alert("Give the cycle a name."); }
+  if (!be.lifts.length) return alert("Add at least one exercise.");
+  const editing = be.editId ? db.blocks.find((b) => b.id === be.editId) : null;
   const cur = activeBlock();
-  if (cur && !confirm(`This ends the active block "${cur.name}". Continue?`)) return;
-  if (cur) { cur.active = false; cur.ended = addDays(be.start, -1) < cur.start ? cur.start : addDays(be.start, -1); }
-  const lifts = be.lifts.map((c) => { const e = effCfg(c); return { ...e, plan: builderPlan(e, n) }; });
-  db.blocks.push({ id: nextId(), name: be.name.trim(), start: be.start, weeks: n + (be.test ? 1 : 0), active: true, lifts, weekOffsets: [] });
-  ui.be = null; save(); toast("Block saved and active");
+  if (!editing) {
+    if (cur && !confirm(`This ends the active cycle "${cur.name}". Continue?`)) return;
+    if (cur) { cur.active = false; cur.ended = addDays(be.start, -1) < cur.start ? cur.start : addDays(be.start, -1); }
+  }
+  const plans = be.lifts.map((L) => ({ L, t: liftT(L), core: liftPlan(liftT(L), L) }));
+  const coreN = Math.max(...plans.map((p) => p.core.length)), anyTest = plans.some((p) => p.t.test);
+  const lifts = plans.map(({ L, t, core }) => ({
+    lift: L.lift, model: "tmpl", method: t.method, oneRm: t.method === "kg" ? "" : L.one?.[""] ?? "", bw: L.bw,
+    // Shorter custom templates rest until the others finish, so test weeks line up.
+    plan: [...core, ...Array.from({ length: coreN - core.length }, () => ({ sets: [] })), ...(t.test ? [testWeek(L.lift, testTarget(L), liftBw(L))] : [])],
+  }));
+  const lens = be.tmpl.blocks.map((b) => b.weeks.length);
+  const data = { name: be.name.trim(), start: be.start, weeks: coreN + (anyTest ? 1 : 0), blocks: lens.length, blockLens: lens, lifts,
+    weekOffsets: lifts.map((l) => editing?.weekOffsets[editing.lifts.findIndex((old) => old.lift === l.lift)] ?? 0),
+    builder: clone({ ...be, step: 2, scope: null, gform: null, xform: null, vopen: null, editId: undefined }) };
+  if (editing) Object.assign(editing, data);
+  else db.blocks.push({ id: nextId(), ...data, active: true });
+  ui.be = null; save(); toast(editing ? "Cycle updated" : "Cycle saved and active");
 }
 
 function rpeCard() {
@@ -1463,7 +2152,7 @@ function renderExercises() {
   const counts = {};
   allHistory().forEach((h) => (counts[h.lift] = (counts[h.lift] || 0) + 1));
   const list = db.exercises.filter((e) => (ui.exPattern === "All" || (ui.exPattern === "Main lifts" ? e.main : e.pattern === ui.exPattern)) &&
-    (!qText || [e.name, e.muscle, e.pattern].some((s) => s.toLowerCase().includes(qText))));
+    (!qText || [e.name, ...musclesOf(e), e.pattern, ...(e.variations ?? [])].some((s) => s.toLowerCase().includes(qText))));
   const groups = PATTERNS.filter((p) => list.some((e) => e.pattern === p));
   setTop("Exercises", `${db.exercises.length} exercises`, `<button class="btn sm" onclick="openExercise()">${ic("plus")} Add</button>${SETTINGS_BTN}`);
   $("main").innerHTML = `${progToggle()}
@@ -1472,7 +2161,8 @@ function renderExercises() {
     ${groups.map((g) => `<div class="title">${g}</div>${list.filter((e) => e.pattern === g).map((e) => `
       <div class="card ex-row" onclick="openExercise(${e.id})">
         <div class="grow"><b>${esc(e.name)}</b>${e.main ? ' <span class="badge">MAIN</span>' : ""}${e.custom ? ' <span class="badge sm">custom</span>' : ""}
-          <div class="tags"><span>${esc(e.muscle)}</span><span>${esc(e.mechanic)}</span>${e.load && e.load !== "kg" ? `<span>${e.load === "bw" ? "Bodyweight" : "BW + kg"}</span>` : ""}${e.measure === "time" ? "<span>Hold</span>" : ""}</div></div>
+          <div class="tags">${musclesOf(e).map((m, k) => `<span class="${k ? "sec" : ""}">${esc(m)}</span>`).join("")}<span>${esc(e.mechanic)}</span>${e.load && e.load !== "kg" ? `<span>${e.load === "bw" ? "Bodyweight" : "BW + kg"}</span>` : ""}${e.measure === "time" ? "<span>Hold</span>" : ""}</div>
+          ${e.variations?.length ? `<div class="mods">Variations: ${esc(e.variations.join(", "))}</div>` : ""}</div>
         ${counts[e.name] ? `<span class="muted">${counts[e.name]} sets</span>` : ""}
       </div>`).join("")}`).join("")}`;
 }
@@ -1482,18 +2172,41 @@ function searchExercises() {
   const el = $("ex-search"); el.focus(); el.setSelectionRange(pos, pos);
 }
 /** after: a picker target (see openPicker) that receives the new exercise once it is saved. */
+/** Muscle groups of an exercise, primary first. */
+const musclesOf = (e) => (e.muscles?.length ? e.muscles : [e.muscle].filter(Boolean));
 function openExercise(id, after, name = "") {
   const e = id ? db.exercises.find((x) => x.id === id) : { name, muscle: "Chest", pattern: "Horizontal Push", mechanic: "Compound", measure: "reps", load: "kg", bw: false, main: false, custom: true };
-  ui.modal = { type: "exercise", e: { ...e }, after };
+  ui.modal = { type: "exercise", e: { ...e, muscles: [...musclesOf(e)], variations: [...(e.variations ?? [])] }, after };
   renderModal();
 }
+/** A new pattern keeps only the muscle groups that pattern can train. */
+function setExPattern(p) {
+  const e = ui.modal.e, ok = PATTERN_MUSCLES[p] ?? MUSCLES;
+  e.pattern = p; e.muscles = e.muscles.filter((m) => ok.includes(m));
+  renderModal();
+}
+/** First muscle picked is the primary one; tapping a picked muscle removes it. */
+function toggleExMuscle(m) {
+  const list = ui.modal.e.muscles, k = list.indexOf(m);
+  k >= 0 ? list.splice(k, 1) : list.push(m);
+  renderModal();
+}
+function makePrimary(m) { const e = ui.modal.e; e.muscles = [m, ...e.muscles.filter((x) => x !== m)]; renderModal(); }
+function addExVariation() {
+  const e = ui.modal.e, v = $("exm-var").value.trim();
+  if (!v) return;
+  if (!e.variations.some((x) => x.toLowerCase() === v.toLowerCase())) e.variations.push(v);
+  renderModal();
+  $("exm-var")?.focus();
+}
+function removeExVariation(k) { ui.modal.e.variations.splice(k, 1); renderModal(); }
 function saveExercise() {
   const e = ui.modal.e;
-  e.name = $("exm-name").value.trim();
-  e.muscle = $("exm-muscle").value; e.pattern = $("exm-pattern").value; e.mechanic = $("exm-mech").value;
-  e.measure = $("exm-measure").value; e.load = $("exm-load").value;
-  e.bw = e.load !== "kg"; e.main = $("exm-main").checked;
+  e.name = String(e.name ?? "").trim();
+  e.bw = e.load !== "kg";
   if (!e.name) return alert("Name is required.");
+  if (!e.muscles.length) return alert("Pick at least one muscle group.");
+  e.muscle = e.muscles[0];
   if (db.exercises.some((x) => x.name.toLowerCase() === e.name.toLowerCase() && x.id !== e.id)) return alert("An exercise with that name already exists.");
   if (e.id) Object.assign(db.exercises.find((x) => x.id === e.id), e);
   else db.exercises.push({ ...e, id: nextId(), custom: true });
@@ -1681,7 +2394,7 @@ function renderModal() {
       <h2>${esc(m.lift)}</h2>
       <label class="f">Date<input type="date" value="${m.date}" onchange="ui.modal.date=this.value"></label>
       ${setsTable(m.lift, m.rows, (j, f) => `ui.modal.rows[${j}].${f}=this.value`, (j) => `ui.modal.rows[${j}].band=nextBand(ui.modal.rows[${j}].band);renderModal()`,
-        (r, j) => `<button class="icon" onclick="ui.modal.rows.splice(${j},1);renderModal()">${ic("x")}</button>`)}
+        (r, j) => `<button class="icon" onclick="ui.modal.rows.splice(${j},1);ui.modRow=null;renderModal()">${ic("x")}</button>`, () => "", "m")}
       <button class="btn-t" style="align-self:flex-start" onclick="ui.modal.rows.push({...(ui.modal.rows.at(-1) ?? {reps:'',t:'',w:'',band:''})});renderModal()">${ic("plus")} Set</button>
       <div class="row">${m.orig ? `<button class="btn-t red" onclick="deleteSession()">Delete</button>` : ""}<span class="grow"></span>
         <button class="btn-t" onclick="ui.modal=null;render()">Cancel</button><button class="btn" onclick="saveSession()">Save</button></div></div>`;
@@ -1710,18 +2423,34 @@ function renderModal() {
     return;
   }
   const e = m.e, locked = e.id && sessionsOf(e.name).length > 0;
-  const sel = (id, opts, v) => `<select id="${id}">${opts.map((o) => `<option ${o === v ? "selected" : ""}>${o}</option>`).join("")}</select>`;
-  const pairs = (id, opts, v) => `<select id="${id}">${opts.map(([k, l]) => `<option value="${k}" ${k === v ? "selected" : ""}>${l}</option>`).join("")}</select>`;
+  // Every field writes straight into ui.modal.e, so re-rendering (pattern, muscles, variations) keeps what was typed.
+  const bind = (key) => `onchange="ui.modal.e.${key}=this.value"`;
+  const sel = (key, opts, v, on = bind(key)) => `<select ${on}>${opts.map((o) => `<option ${o === v ? "selected" : ""}>${esc(o)}</option>`).join("")}</select>`;
+  const pairs = (key, opts, v) => `<select ${bind(key)}>${opts.map(([k, l]) => `<option value="${k}" ${k === v ? "selected" : ""}>${l}</option>`).join("")}</select>`;
+  const allowed = PATTERN_MUSCLES[e.pattern] ?? MUSCLES;
+  const shown = [...allowed, ...e.muscles.filter((x) => !allowed.includes(x))];
   $("modal").innerHTML = `<div class="scrim" onclick="ui.modal=null;render()"></div><div class="dialog">
     <h2>${e.id ? "Edit exercise" : "New exercise"}</h2>
-    <label class="f">Name<input id="exm-name" value="${esc(e.name)}" ${locked ? "disabled" : ""}></label>
-    <label class="f">Muscle group${sel("exm-muscle", MUSCLES, e.muscle)}</label>
-    <label class="f">Movement pattern${sel("exm-pattern", PATTERNS, e.pattern)}</label>
-    <label class="f">Type${sel("exm-mech", MECHANICS, e.mechanic)}</label>
-    <div class="row"><label class="f">Logged as${pairs("exm-measure", MEASURES, e.measure ?? "reps")}</label>
-      <label class="f">Load${pairs("exm-load", LOADS, e.load ?? "kg")}</label></div>
+    <label class="f">Name<input value="${esc(e.name)}" oninput="ui.modal.e.name=this.value" ${locked ? "disabled" : ""}></label>
+    <label class="f">Movement pattern${sel("pattern", PATTERNS, e.pattern, `onchange="setExPattern(this.value)"`)}</label>
+    <div class="f-label">Muscle groups · first is primary, the rest secondary</div>
+    <div class="opt-list">${shown.map((o) => {
+      const k = e.muscles.indexOf(o);
+      return `<button class="fchip ${k >= 0 ? "sel" : ""}" onclick="toggleExMuscle(${q(o)})">${k === 0 ? "<b>Primary</b> " : k > 0 ? `<b>${k + 1}</b> ` : ""}${esc(o)}</button>`;
+    }).join("")}</div>
+    ${e.muscles.length > 1 ? `<div class="row wrap" style="gap:6px"><span class="muted">Make primary:</span>${e.muscles.slice(1).map((o) =>
+      `<button class="btn-t sm" onclick="makePrimary(${q(o)})">${esc(o)}</button>`).join("")}</div>` : ""}
+    <label class="f">Type${sel("mechanic", MECHANICS, e.mechanic)}</label>
+    <div class="row"><label class="f">Logged as${pairs("measure", MEASURES, e.measure ?? "reps")}</label>
+      <label class="f">Load${pairs("load", LOADS, e.load ?? "kg")}</label></div>
     <div class="muted">Bodyweight exercises can be logged with a resistance band.</div>
-    <label class="chk-item"><input type="checkbox" id="exm-main" ${e.main ? "checked" : ""}> Main lift (can be periodized in Blocks)</label>
+    <label class="chk-item"><input type="checkbox" ${e.main ? "checked" : ""} onchange="ui.modal.e.main=this.checked"> Main lift (shown first in Cycles and PRs)</label>
+    <div class="f-label">Variations · e.g. paused, pin, tempo, band, chain</div>
+    ${e.variations.length ? `<div class="opt-list">${e.variations.map((v, k) =>
+      `<button class="fchip sel" onclick="removeExVariation(${k})" title="Remove">${esc(v)} ${ic("x")}</button>`).join("")}</div>` : ""}
+    <div class="row"><input id="exm-var" placeholder="New variation" onkeydown="if(event.key==='Enter')addExVariation()">
+      <button class="btn-o sm" onclick="addExVariation()">${ic("plus")} Add</button></div>
+    <div class="muted">Each set can use any mix of variations (or none). Variation sets don't count towards standard PRs.</div>
     ${locked ? `<div class="muted">Name locked: this exercise has history.</div>` : ""}
     <div class="row">${e.custom && e.id ? `<button class="btn-t red" onclick="deleteExercise()">Delete</button>` : ""}<span class="grow"></span>
       <button class="btn-t" onclick="ui.modal=null;render()">Cancel</button><button class="btn" onclick="saveExercise()">Save</button></div></div>`;
