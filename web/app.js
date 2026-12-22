@@ -2,7 +2,7 @@
 // Inside the Android app data goes to its SQLite database (AndroidDb bridge); in a browser to localStorage.
 const storage = window.AndroidDb ?? localStorage;
 const STORE = "gymlog-db";
-const SCHEMA = 5;
+const SCHEMA = 6;
 ["ironlog-v1", "ironlog-v2"].forEach((k) => storage.removeItem(k));
 // Keep data saved under the app's former name.
 if (!storage.getItem(STORE) && storage.getItem("ironlog-db")) storage.setItem(STORE, storage.getItem("ironlog-db"));
@@ -45,6 +45,10 @@ const MIGRATIONS = {
       const wk = l.plan.at(-1);
       if (wk?.test) l.plan[l.plan.length - 1] = testWeek(l.lift, wk.sets.at(-1).w, d.exercises.find((e) => e.name === l.lift)?.bw ? BW_FACTOR * kg : 0);
     }));
+  },
+  6: (d) => {
+    d.skippedDays = [];
+    d.blocks.forEach((b) => { b.weekOffsets = []; });
   },
 };
 function migrate(d) {
@@ -113,8 +117,26 @@ function bwAt(date = today()) {
 const bwOf = (name, date) => (exByName(name)?.bw ? BW_FACTOR * bwAt(date) : 0);
 const activeBlock = () => db.blocks.find((b) => b.active);
 const mondayOf = (iso) => { const d = new Date(iso + "T00:00"); return addDays(iso, -((d.getDay() + 6) % 7)); };
-/** Block weeks are calendar weeks (Mon–Sun) counted from the week the block starts in. */
+/** Running plans use calendar weeks (Mon–Sun). */
 const blockWeek = (b, date = today()) => Math.floor(daysBetween(mondayOf(b.start), date) / 7) + 1;
+
+// History groups sets by lift and date. Count each session once, including edits and added exercises.
+function liftSessions(b, i, date) {
+  const dates = new Set();
+  for (const l of db.logs) {
+    if (l.lift === b.lifts[i].lift && l.date >= b.start && l.date <= date) dates.add(l.date);
+  }
+  return dates.size;
+}
+function liftWeek(b, i, date = today()) {
+  if (date < b.start) return 0;
+  return Math.max(1, 1 + liftSessions(b, i, date) + (b.weekOffsets[i] ?? 0));
+}
+function setLiftWeek(i, week) {
+  const b = activeBlock();
+  b.weekOffsets[i] = week - 1 - liftSessions(b, i, today());
+  save(); render();
+}
 
 /** "3-4x" → 3, "0-2x" → 2, "4" → 4. */
 function setCount(text) {
@@ -279,13 +301,10 @@ function expand(entries) {
 
 function planFor(name, date = today()) {
   const b = activeBlock();
-  const cfg = b?.lifts.find((l) => l.lift === name);
-  if (cfg) {
-    let wk = blockWeek(b, date);
-    const weekStart = addDays(mondayOf(b.start), (wk - 1) * 7);
-    // Already trained this lift in the current block week → next session gets next week's sets.
-    if (sessionsOf(name).some((s) => s.date >= weekStart && s.date < date)) wk++;
-    if (wk >= 1 && wk <= b.weeks) return { type: "block", week: wk, sets: expand(cfg.plan[wk - 1].sets) };
+  const i = b?.lifts.findIndex((l) => l.lift === name);
+  if (i >= 0) {
+    const wk = liftWeek(b, i, date);
+    if (wk >= 1 && wk <= b.weeks) return { type: "block", week: wk, sets: expand(b.lifts[i].plan[wk - 1].sets) };
   }
   const last = sessionsOf(name).find((s) => s.date !== date);
   if (last) return { type: "last", sets: expand(last.entries) };
@@ -306,20 +325,27 @@ function buildRows(name, setsText, date) {
  */
 function weekOrder(prog) {
   const from = mondayOf(today()), to = addDays(from, 6), inWeek = (d) => d >= from && d <= to;
+  const skipped = db.skippedDays.filter((s) => s.week === from && s.programId === prog.id && prog.days[s.dayIdx]).map((s) => s.dayIdx);
   const fixed = prog.days.map((d) => d.items.map((it) => resolveItem(it.label).exercise).filter(Boolean));
   const doneOn = prog.days.map((_, i) => {
     if (db.workout?.programId === prog.id && db.workout.dayIdx === i) return null; // in progress
     const logged = db.dayLog.filter((l) => l.programId === prog.id && l.dayIdx === i && inWeek(l.date)).map((l) => l.date);
     // Workouts not finished in the app (e.g. imported) count via exercises that only this day has.
     const own = fixed[i].filter((ex) => !fixed.some((f, k) => k !== i && f.includes(ex)));
-    const trained = db.logs.filter((l) => own.includes(l.lift) && inWeek(l.date)).map((l) => l.date);
+    const trained = skipped.includes(i) ? [] : db.logs.filter((l) => l.source !== "app" && own.includes(l.lift) && inWeek(l.date)).map((l) => l.date);
     return [...logged, ...trained].sort()[0] ?? null;
   });
   const std = prog.days.map((_, i) => i);
   const picked = db.weekOrder?.week === from && db.weekOrder.programId === prog.id ? db.weekOrder.order.filter((i) => i < std.length) : [];
-  const todo = [...picked, ...std.filter((i) => !picked.includes(i))].filter((i) => !doneOn[i]);
+  const todo = [...picked, ...std.filter((i) => !picked.includes(i))].filter((i) => !doneOn[i] && !skipped.includes(i));
   const done = std.filter((i) => doneOn[i]).sort((a, b) => (doneOn[a] < doneOn[b] ? -1 : doneOn[a] > doneOn[b] ? 1 : a - b));
-  return { todo, done, doneOn };
+  return { todo, done, doneOn, skipped: skipped.filter((i) => !doneOn[i]) };
+}
+function skipDay(dayIdx, skip) {
+  const week = mondayOf(today()), programId = currentProgram().id;
+  db.skippedDays = db.skippedDays.filter((s) => s.week === week && (s.programId !== programId || s.dayIdx !== dayIdx));
+  if (skip) db.skippedDays.push({ week, programId, dayIdx });
+  save(); render();
 }
 /** Moves a day to the front of this week's to-do list (resets next week). */
 function doNext(i) {
@@ -401,7 +427,7 @@ const goalText = (sets) => sets.map((s) => `${s.reps}x${s.w || "?"}`).join(" · 
 // ================= HOME =================
 function renderHome() {
   const prog = currentProgram();
-  const { todo, done, doneOn } = weekOrder(prog);
+  const { todo, done, doneOn, skipped } = weekOrder(prog);
   const b = activeBlock();
   setTop("GymLog", niceDate(today()), SETTINGS_BTN);
   const w = db.workout;
@@ -421,9 +447,12 @@ function renderHome() {
         <div class="ex-name">${esc(program(w.programId)?.days[w.dayIdx]?.name)}</div>
         <div class="muted">${w.items.filter((i) => i.status !== "pending").length}/${w.items.length} exercises done · tap to continue</div></button>` : ""}
     <div><div class="title">Current split</div><div class="ex-name">${esc(prog.name)}</div>
-      ${b ? `<div class="muted">Active block: <b class="lime">${esc(b.name)}</b> · week ${Math.min(Math.max(blockWeek(b), 1), b.weeks)}/${b.weeks}</div>` : ""}</div>
+      ${b ? `<div class="muted">Active block: <b class="lime">${esc(b.name)}</b> · ${b.weeks} weeks</div>` : ""}</div>
     ${order.map((i) => dayCard(prog.days[i], i, { active: i === active, next: active == null && i === todo[0], doneOn: doneOn[i], locked: !!w && i !== active, canMove: active == null && todo.includes(i) && i !== todo[0] })).join("")}
-    ${todo.length ? "" : `<div class="muted" style="text-align:center">All days done this week. New week starts in standard order.</div>`}`}`;
+    ${skipped.map((i) => `<div class="card done-day"><div class="row"><b class="grow">${esc(prog.days[i].name)} · Skipped this week</b>
+      <button class="btn-t sm" onclick="skipDay(${i},false)">Undo</button></div>
+      <div class="muted">${prog.days[i].items.map((it) => esc(it.label)).join(" · ")}</div></div>`).join("")}
+    ${todo.length ? "" : `<div class="muted" style="text-align:center">No days left this week. Standard order returns Monday.</div>`}`}`;
 }
 /** Segmented tabs bound to ui[key], like the Stats tabs. */
 const segTabs = (tabs, cur, key) => `<div class="seg">${tabs.map(([k, l]) =>
@@ -440,8 +469,9 @@ function dayCard(d, i, s) {
     <div class="row"><b class="grow" style="font-size:18px">${esc(d.name)}</b>${badge}
       ${s.canMove ? `<button class="btn-t sm" onclick="doNext(${i})">Do next</button>` : ""}</div>
     <table class="plan">${d.items.map((it) => `<tr><td class="mono muted">${esc(setsLabel(it.sets))}</td><td>${esc(it.label)}</td></tr>`).join("")}</table>
-    ${goals.length && !s.doneOn ? `<div class="goals">${goals.map(({ ex, p }) => `<div><b>${esc(ex)}</b> <span class="mono">${goalText(p.sets)}</span></div>`).join("")}</div>` : ""}
+    ${goals.length && !s.doneOn ? `<div class="goals">${goals.map(({ ex, p }) => `<div><b>${esc(ex)} · W${p.week}</b> <span class="mono">${goalText(p.sets)}</span></div>`).join("")}</div>` : ""}
     ${btn}
+    ${!s.active && !s.doneOn ? `<button class="btn-t sm" onclick="skipDay(${i},true)">${ic("skip")} Skip this week</button>` : ""}
   </div>`;
 }
 
@@ -1201,7 +1231,10 @@ function saveProgram() {
   if (!pb.days.length || pb.days.some((d) => !d.items.length)) return alert("Every day needs at least one exercise.");
   const data = { name: pb.name.trim(), days: pb.days };
   let id = pb.id;
-  if (id) Object.assign(program(id), data);
+  if (id) {
+    Object.assign(program(id), data);
+    db.skippedDays = db.skippedDays.filter((s) => s.programId !== id || s.dayIdx < data.days.length);
+  }
   else { id = nextId(); db.programs.push({ id, notes: "", ...data }); }
   if (pb.makeCurrent) db.currentProgramId = id;
   ui.pb = null; save(); toast("Split saved");
@@ -1230,15 +1263,20 @@ function renderBlocks() {
   rpeRefresh();
 }
 function blockCard(b) {
-  const wk = blockWeek(b);
   const open = ui.blockOpen[b.id] ?? b.active;
-  const end = b.ended ?? addDays(b.start, b.weeks * 7 - 1);
   return `<div class="card ${b.active ? "cur-prog" : ""}">
     <div class="row" style="cursor:pointer" onclick="ui.blockOpen[${b.id}]=${!open};render()">
       <div class="grow"><b>${esc(b.name)}</b> ${b.active ? '<span class="badge">ACTIVE</span>' : ""}
-        <div class="muted">${dmy(b.start)} – ${dmy(end)} · ${b.weeks} weeks${b.active && wk >= 1 && wk <= b.weeks ? ` · now week ${wk}` : ""}</div>
+        <div class="muted">${dmy(b.start)}${b.ended ? ` – ${dmy(b.ended)}` : ""} · ${b.weeks} weeks</div>
         <div class="muted">${b.lifts.map((l) => esc(l.lift)).join(" · ")}</div></div><span>${chev(open)}</span></div>
-    ${open ? `${b.lifts.map((l, li) => planTable(l, l.plan, b.active ? wk : 0, null, `setTestTarget(${b.id},${li},this.value)`)).join("")}
+    ${open ? `${b.active ? `<div class="muted">Each lift advances once per date with logged sets. Adjust its next week below.</div>` : ""}
+      ${b.lifts.map((l, li) => {
+        const wk = b.active ? liftWeek(b, li) : 0;
+        const picker = wk ? `<label class="f">${esc(l.lift)} · Next week<select onchange="setLiftWeek(${li},Number(this.value))">
+          ${l.plan.map((p, i) => `<option value="${i + 1}" ${wk === i + 1 ? "selected" : ""}>${p.test ? "Test week" : `Week ${i + 1}`}</option>`).join("")}
+          <option value="${b.weeks + 1}" ${wk > b.weeks ? "selected" : ""}>Complete</option></select></label>` : "";
+        return picker + planTable(l, l.plan, wk, null, `setTestTarget(${b.id},${li},this.value)`);
+      }).join("")}
       <div class="row wrap">${hasTest(b)
         ? `<button class="btn-t" onclick="removeTestWeek(${b.id})">Remove test week</button>`
         : `<button class="btn-t" onclick="addTestWeek(${b.id})">${ic("plus")} Add test week</button>`}
@@ -1343,7 +1381,7 @@ function renderBlockBuilder() {
       <label class="f">Block name<input value="${esc(be.name)}" placeholder="e.g. Winter strength" onchange="ui.be.name=this.value"></label>
       <div class="row"><label class="f">Start date<input type="date" value="${be.start}" onchange="ui.be.start=this.value;render()"></label>
         <label class="f">Weeks<input inputmode="numeric" value="${esc(be.weeks)}" onchange="ui.be.weeks=this.value;render()"></label></div>
-      <div class="muted">${n > 0 ? `${dmy(be.start)} – ${dmy(addDays(be.start, (n + (be.test ? 1 : 0)) * 7 - 1))}` : ""}</div>
+      <div class="muted">Each lift advances one week per training date, starting from the selected date.</div>
       <label class="chk-item"><input type="checkbox" ${be.test ? "checked" : ""} onchange="ui.be.test=this.checked;render()"> Add test week at the end (singles at 90% · 95% · 100% of target)</label>
     </div>
     <div class="card col"><div class="title">Default scheme · all lifts</div>${schemeFields(be.def, "ui.be.def")}</div>
@@ -1399,7 +1437,7 @@ function saveBlock() {
   if (cur && !confirm(`This ends the active block "${cur.name}". Continue?`)) return;
   if (cur) { cur.active = false; cur.ended = addDays(be.start, -1) < cur.start ? cur.start : addDays(be.start, -1); }
   const lifts = be.lifts.map((c) => { const e = effCfg(c); return { ...e, plan: builderPlan(e, n) }; });
-  db.blocks.push({ id: nextId(), name: be.name.trim(), start: be.start, weeks: n + (be.test ? 1 : 0), active: true, lifts });
+  db.blocks.push({ id: nextId(), name: be.name.trim(), start: be.start, weeks: n + (be.test ? 1 : 0), active: true, lifts, weekOffsets: [] });
   ui.be = null; save(); toast("Block saved and active");
 }
 
