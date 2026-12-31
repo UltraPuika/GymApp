@@ -188,6 +188,15 @@ function resolveItem(label, pool) {
   return { options: db.exercises.map((e) => e.name) };
 }
 const slotExercises = (label) => db.exercises.filter(SLOTS[label]).map((e) => e.name);
+/** The names in a split row: several for "A / B", which is a choice on the day or, with item.superset, done together. */
+const altsOf = (label) => (exByName(label) || SLOTS[label] ? [label] : label.split(" / ").map((s) => s.trim()));
+/** Exercises a split row puts into the workout without asking: a single one, or every member of a superset. */
+function fixedExercises(it) {
+  const r = resolveItem(it.label);
+  if (r.exercise) return [r.exercise];
+  return it.superset ? r.options : [];
+}
+const itemTitle = (it) => (it.superset ? altsOf(it.label).join(" + ") : it.label);
 /** Swap candidates for an exercise: same movement pattern. */
 function alternativesFor(item) {
   if (item.options) return item.options;
@@ -523,7 +532,7 @@ function buildRows(name, setsText, date, itemMods = null) {
 function weekOrder(prog) {
   const from = mondayOf(today()), to = addDays(from, 6), inWeek = (d) => d >= from && d <= to;
   const skipped = db.skippedDays.filter((s) => s.week === from && s.programId === prog.id && prog.days[s.dayIdx]).map((s) => s.dayIdx);
-  const fixed = prog.days.map((d) => d.items.map((it) => resolveItem(it.label).exercise).filter(Boolean));
+  const fixed = prog.days.map((d) => d.items.flatMap(fixedExercises));
   const doneOn = prog.days.map((_, i) => {
     if (db.workout?.programId === prog.id && db.workout.dayIdx === i) return null; // in progress
     const logged = db.dayLog.filter((l) => l.programId === prog.id && l.dayIdx === i && inWeek(l.date)).map((l) => l.date);
@@ -561,7 +570,7 @@ const ICONS = {
   trash: '<path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6"/>',
   swap: '<path d="M7 4 3 8l4 4M3 8h14M17 20l4-4-4-4M21 16H7"/>',
   play: '<path d="M8 5v14l11-7z"/>', circle: '<circle cx="12" cy="12" r="7"/>', skip: '<path d="M5 5l10 7-10 7zM19 5v14"/>',
-  up: '<path d="m18 15-6-6-6 6"/>', copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/>', down: '<path d="m6 9 6 6 6-6"/>', arrowUp: '<path d="M12 19V5M5 12l7-7 7 7"/>',
+  up: '<path d="m18 15-6-6-6 6"/>', grip: '<path stroke-width="3" d="M9 6h.01M9 12h.01M9 18h.01M15 6h.01M15 12h.01M15 18h.01"/>', copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/>', down: '<path d="m6 9 6 6 6-6"/>', arrowUp: '<path d="M12 19V5M5 12l7-7 7 7"/>',
 };
 const ic = (name) => svg(ICONS[name], "ic");
 const chev = (open) => ic(open ? "up" : "down");
@@ -655,7 +664,7 @@ function renderHome() {
     ${order.map((i) => dayCard(prog.days[i], i, { active: i === active, next: active == null && i === todo[0], doneOn: doneOn[i], locked: !!w && i !== active, canMove: active == null && todo.includes(i) && i !== todo[0] })).join("")}
     ${skipped.map((i) => `<div class="card done-day"><div class="row"><b class="grow">${esc(prog.days[i].name)} · Skipped this week</b>
       <button class="btn-t sm" onclick="skipDay(${i},false)">Undo</button></div>
-      <div class="muted">${prog.days[i].items.map((it) => esc(it.label)).join(" · ")}</div></div>`).join("")}
+      <div class="muted">${prog.days[i].items.map((it) => esc(itemTitle(it))).join(" · ")}</div></div>`).join("")}
     ${todo.length ? "" : `<div class="muted" style="text-align:center">No days left this week. Standard order returns Monday.</div>`}`}`;
 }
 /** Segmented tabs bound to ui[key], like the Stats tabs. */
@@ -663,7 +672,7 @@ const segTabs = (tabs, cur, key) => `<div class="seg">${tabs.map(([k, l]) =>
   `<button class="${cur === k ? "sel" : ""}" onclick="ui.${key}='${k}';$('main').scrollTop=0;render()">${l}</button>`).join("")}</div>`;
 
 function dayCard(d, i, s) {
-  const goals = d.items.map((it) => resolveItem(it.label).exercise).filter(Boolean)
+  const goals = d.items.flatMap(fixedExercises)
     .map((ex) => ({ ex, p: planFor(ex) })).filter(({ p }) => p.type === "block");
   const badge = s.active ? `<span class="badge">IN PROGRESS</span>` : s.next ? `<span class="badge">NEXT UP</span>`
     : s.doneOn ? `<span class="badge done">${ic("check")} ${WEEKDAYS[(new Date(s.doneOn + "T00:00").getDay() + 6) % 7]}</span>` : "";
@@ -672,7 +681,7 @@ function dayCard(d, i, s) {
   return `<div class="card day ${s.active || s.next ? "next" : ""} ${s.doneOn && !s.active ? "done-day" : ""}">
     <div class="row"><b class="grow" style="font-size:18px">${esc(d.name)}</b>${badge}
       ${s.canMove ? `<button class="btn-t sm" onclick="doNext(${i})">Do next</button>` : ""}</div>
-    <table class="plan">${d.items.map((it) => `<tr><td class="mono muted">${esc(setsLabel(it.sets))}</td><td>${esc(it.label)}${itemModsTag(it)}</td></tr>`).join("")}</table>
+    <table class="plan">${d.items.map((it) => `<tr><td class="mono muted">${esc(setsLabel(it.sets))}</td><td>${esc(itemTitle(it))}${itemModsTag(it)}</td></tr>`).join("")}</table>
     ${goals.length && !s.doneOn ? `<div class="goals">${goals.map(({ ex, p }) => `<div><b>${esc(ex)} · ${cyclePos(activeBlock(), p.week)}</b> <span class="mono">${goalText(p.sets)}</span></div>`).join("")}</div>` : ""}
     ${btn}
     ${!s.active && !s.doneOn ? `<button class="btn-t sm" onclick="skipDay(${i},true)">${ic("skip")} Skip this week</button>` : ""}
@@ -688,10 +697,15 @@ function startDay(dayIdx) {
   if (!same) {
     db.workout = {
       programId: prog.id, dayIdx, date: today(), current: 0, bw: fmt(bwAt()),
-      items: prog.days[dayIdx].items.map((it) => {
+      items: prog.days[dayIdx].items.flatMap((it) => {
         const r = resolveItem(it.label, it.pool);
+        const fresh = () => ({ label: it.label, sets: it.sets, exercise: null, options: null, mods: null, status: "pending", rows: null, planType: null, logIds: [] });
+        if (it.superset && r.options) {
+          const ss = nextId();
+          return r.options.map((name) => ({ ...fresh(), label: name, exercise: name, ss }));
+        }
         const mods = r.exercise && it.mods?.some((m) => m?.length) ? it.mods : null;
-        return { label: it.label, sets: it.sets, exercise: r.exercise ?? null, options: r.options ?? null, mods, status: "pending", rows: null, planType: null, logIds: [] };
+        return [{ ...fresh(), exercise: r.exercise ?? null, options: r.options ?? null, mods }];
       }),
     };
     save();
@@ -742,6 +756,7 @@ function swapCard(item, i) {
       const k = sel.indexOf(o);
       return `<button class="fchip ${k >= 0 ? "sel" : ""}" onclick="togglePick(${q(o)})">${k >= 0 ? `<b>${k + 1}</b> ` : ""}${esc(o)}</button>`;
     }).join("")}<button class="fchip" onclick="openPicker({ mode: 'pick' })">${ic("plus")} Choose any…</button></div>
+    ${sel.length > 1 && !item.ss ? `<label class="chk-item"><input type="checkbox" ${ui.pick.ss ? "checked" : ""} onchange="ui.pick.ss=this.checked"> Do as superset</label>` : ""}
     <div class="row"><span class="grow"></span>
       ${item.exercise ? `<button class="btn-t" onclick="ui.swap=null;ui.pick=null;render()">Cancel</button>` : ""}
       <button class="btn" ${sel.length ? "" : "disabled"} onclick="applyPick(${i})">Use ${sel.length > 1 ? `${sel.length} exercises` : "exercise"}</button></div></div>`;
@@ -760,24 +775,53 @@ function applyPick(i) {
   const items = sel.map((name, k) => name === it.exercise ? it
     : !keep && k === 0 ? Object.assign(it, { exercise: name, rows: null, planType: null, mods: null })
     : { label: it.label, sets: it.sets, exercise: name, options: it.options, mods: null, status: "pending", rows: null, planType: null, logIds: [] });
+  const ss = it.ss ?? (sel.length > 1 && ui.pick.ss ? nextId() : null);
+  if (ss) items.forEach((x) => (x.ss = ss));
   w.items.splice(i, 1, ...items);
   ui.swap = null; ui.pick = null;
   save(); render();
 }
 
+/** Indices of the exercises still to do in item i's superset (just i when it isn't in one). */
+function supersetOf(i) {
+  const { items } = db.workout, ss = items[i]?.ss;
+  if (!ss) return [i];
+  return items.flatMap((x, k) => (k === i || (x.ss === ss && x.status === "pending") ? [k] : []));
+}
+const itemTable = (item, i) => setsTable(item.exercise, item.rows, (j, f) => `setRow(${i},${j},'${f}',this.value)`, (j) => `cycleBand(${i},${j})`,
+  (r, j) => `<button class="tick ${r.done ? "on" : ""}" onclick="toggleDone(${i},${j})">${ic("check")}</button>`, (r) => (r.done ? "set-done" : ""), `w:${i}`);
+const setButtons = (item, i) => `<button class="btn-t" onclick="addRow(${i})">${ic("plus")} Set</button>
+  ${item.rows.length > 1 ? `<button class="btn-t muted" onclick="removeRow(${i})">${ic("minus")} Set</button>` : ""}`;
+const changeButton = (i) => `<button class="btn-o sm" onclick="db.workout.current=${i};ui.swap=${i};render()">${ic("swap")} Change</button>`;
+
 function upNextCard(item, i) {
   const w = db.workout;
   if (!item.exercise) return swapCard(item, i);
+  const group = supersetOf(i);
+  if (group.length > 1) return supersetCard(group);
   return `<div class="card up">
     <div class="row"><div class="grow"><div class="muted">UP NEXT · ${i + 1} of ${w.items.length}</div>
       <div class="ex-name">${esc(item.exercise)}</div></div>
-      <button class="btn-o sm" onclick="ui.swap=${i};render()">${ic("swap")} Change</button></div>
-    ${setsTable(item.exercise, item.rows, (j, f) => `setRow(${i},${j},'${f}',this.value)`, (j) => `cycleBand(${i},${j})`,
-      (r, j) => `<button class="tick ${r.done ? "on" : ""}" onclick="toggleDone(${i},${j})">${ic("check")}</button>`, (r) => (r.done ? "set-done" : ""), `w:${i}`)}
-    <div class="row"><button class="btn-t" onclick="addRow(${i})">${ic("plus")} Set</button>
-      ${item.rows.length > 1 ? `<button class="btn-t muted" onclick="removeRow(${i})">${ic("minus")} Set</button>` : ""}
+      ${changeButton(i)}</div>
+    ${itemTable(item, i)}
+    <div class="row">${setButtons(item, i)}
       <span class="grow"></span><button class="btn-t" onclick="skipItem(${i})">Skip</button>
       <button class="btn" onclick="completeItem(${i})">Complete ${ic("check")}</button></div>
+  </div>`;
+}
+
+/** All exercises of a superset in one card, so sets can be alternated between them. */
+function supersetCard(group) {
+  return `<div class="card up"><div class="muted">SUPERSET · alternate sets</div>
+    ${group.map((i, n) => {
+      const item = db.workout.items[i];
+      ensureRows(item);
+      return `<div class="row"><div class="grow ex-name">${String.fromCharCode(65 + n)} · ${esc(item.exercise)}</div>${changeButton(i)}</div>
+        ${itemTable(item, i)}
+        <div class="row">${setButtons(item, i)}</div>`;
+    }).join("")}
+    <div class="row"><span class="grow"></span><button class="btn-t" onclick="skipSuperset(${group[0]})">Skip</button>
+      <button class="btn" onclick="completeSuperset(${group[0]})">Complete superset ${ic("check")}</button></div>
   </div>`;
 }
 
@@ -793,9 +837,11 @@ function itemRow(it, i) {
     const logs = shown.map((r) => rowToLog(r, it.exercise)).filter(Boolean);
     summary = groupSets(logs).map((g) => setText({ ...g, band: null, mods: null }) + (g.band ? ` ${g.band}` : "") + (g.mods ? ` (${modText(g.mods)})` : "")).join(" · ") || (it.status === "done" ? "done" : `${rows.length} sets`);
   }
-  return `<div class="item-wrap"><button class="item ${it.status} ${i === w.current ? "cur" : ""}" onclick="focusItem(${i})">
+  const inSuperset = it.ss && w.items.filter((x) => x.ss === it.ss).length > 1;
+  const isCur = i === w.current || (it.status === "pending" && w.current >= 0 && supersetOf(w.current).includes(i));
+  return `<div class="item-wrap"><button class="item ${it.status} ${isCur ? "cur" : ""}" onclick="focusItem(${i})">
     <span class="st">${icon}</span>
-    <div class="grow"><div><span class="mono muted">${esc(setsLabel(it.sets))}</span> ${esc(it.exercise ?? it.label)}</div>
+    <div class="grow"><div><span class="mono muted">${esc(setsLabel(it.sets))}</span> ${esc(it.exercise ?? it.label)}${inSuperset ? ' <span class="badge sm">SUPERSET</span>' : ""}</div>
       <div class="muted mono" style="font-size:12px">${esc(summary)}</div></div></button>
     <button class="icon" title="Remove from workout" aria-label="Remove from workout" onclick="removeItem(${i})">${ic("x")}</button></div>`;
 }
@@ -814,7 +860,8 @@ function removeItem(i) {
 }
 /**
  * Pick any exercise from the library, or create one when it is missing.
- * mode: "add" (new item in today's workout), "pick" (into the open exercise choice), "pool" (a split placeholder's defaults, with di/k).
+ * mode: "add" (new item in today's workout), "pick" (into the open exercise choice), "pool" (a split placeholder's defaults, with di/k),
+ * "alt" (another exercise in a split row, with di/k).
  */
 function openPicker(target) { ui.modal = { type: "addEx", q: "", target }; renderModal(); }
 function openAddExercise() { openPicker({ mode: "add" }); }
@@ -833,6 +880,10 @@ function pickExercise(name, target = ui.modal.target) {
   if (target.mode === "pool") {
     const it = ui.pb.days[target.di].items[target.k];
     it.pool = [...new Set([...poolOf(it), name])];
+  }
+  if (target.mode === "alt") {
+    const it = ui.pb.days[target.di].items[target.k];
+    setAlts(it, [...new Set([...altsOf(it.label), name])]);
   }
   render();
 }
@@ -876,22 +927,37 @@ function advance(from) {
 }
 function skipItem(i) { db.workout.items[i].status = "skipped"; advance(i); save(); $("main").scrollTop = 0; render(); }
 
-function completeItem(i) {
-  const w = db.workout, it = w.items[i];
-  const anyTicked = it.rows.some((r) => r.done);
-  const rows = it.rows.filter((r) => (anyTicked ? r.done : true)).map((r) => rowToLog(r, it.exercise)).filter(Boolean);
-  // Main lifts drive blocks and PRs, so they need real sets; accessories can be ticked off empty.
-  if (!rows.length && exByName(it.exercise)?.main) return alert("Enter at least one set for a main lift.");
-  db.logs = db.logs.filter((l) => !it.logIds.includes(l.id));
-  it.logIds = rows.map((r) => {
-    const id = nextId();
-    db.logs.push({ id, date: w.date, lift: it.exercise, ...r, source: "app" });
-    return id;
+function skipSuperset(i) {
+  const group = supersetOf(i);
+  group.forEach((k) => (db.workout.items[k].status = "skipped"));
+  advance(group.at(-1)); save(); $("main").scrollTop = 0; render();
+}
+
+function completeItem(i) { completeItems([i]); }
+function completeSuperset(i) { completeItems(supersetOf(i)); }
+/** Saves the sets of the given items; nothing is saved unless all of them can be. */
+function completeItems(indices) {
+  const w = db.workout;
+  const entries = indices.map((i) => {
+    const it = w.items[i], anyTicked = it.rows.some((r) => r.done);
+    return { it, rows: it.rows.filter((r) => (anyTicked ? r.done : true)).map((r) => rowToLog(r, it.exercise)).filter(Boolean) };
   });
-  it.status = "done";
-  advance(i);
+  // Main lifts drive blocks and PRs, so they need real sets; accessories can be ticked off empty.
+  const empty = entries.find((e) => !e.rows.length && exByName(e.it.exercise)?.main);
+  if (empty) return alert(entries.length > 1 ? `Enter at least one set for ${empty.it.exercise}.` : "Enter at least one set for a main lift.");
+  entries.forEach(({ it, rows }) => {
+    db.logs = db.logs.filter((l) => !it.logIds.includes(l.id));
+    it.logIds = rows.map((r) => {
+      const id = nextId();
+      db.logs.push({ id, date: w.date, lift: it.exercise, ...r, source: "app" });
+      return id;
+    });
+    it.status = "done";
+  });
+  advance(indices.at(-1));
   save(); $("main").scrollTop = 0;
-  toast(rows.length ? `${it.exercise} saved · ${rows.length} sets` : `${it.exercise} done`);
+  const names = entries.map((e) => e.it.exercise).join(" + "), count = entries.reduce((n, e) => n + e.rows.length, 0);
+  toast(count ? `${names} saved · ${count} sets` : `${names} done`);
 }
 function finishWorkout() {
   const w = db.workout, n = w.items.filter((i) => i.status === "done").length;
@@ -1379,9 +1445,10 @@ function renderPrograms() {
         <div class="grow"><b>${esc(p.name)}</b> ${isCur ? '<span class="badge">CURRENT</span>' : ""}
           <div class="muted">${p.days.length}-day split</div></div><span>${chev(open)}</span></div>
       ${open ? `<div class="days">${p.days.map((d) => `<div class="pday"><b>${esc(d.name)}</b>
-          ${d.items.map((it) => `<div><span class="mono muted">${esc(setsLabel(it.sets))}</span> ${esc(it.label)}${itemModsTag(it)}</div>`).join("")}</div>`).join("")}</div>
+          ${d.items.map((it) => `<div><span class="mono muted">${esc(setsLabel(it.sets))}</span> ${esc(itemTitle(it))}${itemModsTag(it)}</div>`).join("")}</div>`).join("")}</div>
         <div class="row">${isCur ? "" : `<button class="btn" onclick="makeCurrent(${p.id})">Make current</button>`}
-          <span class="grow"></span><button class="btn-t" onclick="openProgramBuilder(${p.id})">Edit</button>
+          <span class="grow"></span><button class="btn-t" onclick="openProgramBuilder(${p.id}, true)">${ic("copy")} Copy</button>
+          <button class="btn-t" onclick="openProgramBuilder(${p.id})">Edit</button>
           ${isCur ? "" : `<button class="btn-t red" onclick="deleteProgram(${p.id})">Delete</button>`}</div>` : ""}
     </div>`;
   }).join("");
@@ -1393,11 +1460,92 @@ function deleteProgram(id) {
   save(); render();
 }
 
-function openProgramBuilder(id) {
+/** Edits split id, or with copy starts a new split from it. */
+function openProgramBuilder(id, copy = false) {
   const p = id ? program(id) : null;
-  ui.pb = p ? JSON.parse(JSON.stringify({ id: p.id, name: p.name, days: p.days, makeCurrent: p.id === db.currentProgramId }))
-    : { id: null, name: "", makeCurrent: true, days: [{ name: "Day 1", items: [{ sets: "3", label: "Squat" }] }] };
+  // "from" is a day's saved position, so saving can tell where each day moved.
+  ui.pb = p ? JSON.parse(JSON.stringify({
+    id: copy ? null : p.id, name: copy ? `${p.name} (copy)` : p.name, notes: p.notes,
+    days: copy ? p.days : p.days.map((d, from) => ({ ...d, from })), makeCurrent: !copy && p.id === db.currentProgramId,
+  })) : { id: null, name: "", makeCurrent: true, days: [{ name: "Day 1", items: [{ sets: "3", label: "Squat" }] }] };
+  ui.pbPool = null;
   $("main").scrollTop = 0; render();
+}
+const dragHandle = (label, args = "") => `<button class="drag" title="${label}" aria-label="${label}" onpointerdown="startDrag(event, this${args})">${ic("grip")}</button>`;
+/**
+ * Drag-to-reorder in the split builder, for days or (with di) the exercises of day di.
+ * Built on pointer events because HTML drag-and-drop doesn't work with touch in the Android WebView.
+ */
+function startDrag(e, handle, di = null) {
+  const main = $("main");
+  if (e.button || main.querySelector(".dragging")) return;
+  e.preventDefault();
+  document.activeElement?.blur(); // commit a field still being typed in
+  if (!handle.isConnected) return;
+  const block = handle.closest(".pb-drag"), list = block.parentElement;
+  const listNo = [...main.querySelectorAll(".pb-list")].indexOf(list);
+  // Days collapse to their headers while dragged; keep the grabbed one where it was.
+  const grabbedAt = block.getBoundingClientRect().top, scrolledTo = main.scrollTop;
+  list.classList.add("sorting");
+  block.classList.add("dragging");
+  main.scrollTop += block.getBoundingClientRect().top - grabbedAt;
+
+  const blocks = [...list.children], from = blocks.indexOf(block);
+  const startY = e.clientY, startScroll = main.scrollTop, listeners = new AbortController();
+  let y = startY, to = from, moved = false, frame;
+
+  const update = () => {
+    const first = blocks[0], last = blocks.at(-1), mid = (b) => b.offsetTop + b.offsetHeight / 2;
+    const dy = Math.min(last.offsetTop + last.offsetHeight - block.offsetTop - block.offsetHeight,
+      Math.max(first.offsetTop - block.offsetTop, y - startY + main.scrollTop - startScroll));
+    const top = block.offsetTop + dy, bottom = top + block.offsetHeight;
+    to = from - blocks.slice(0, from).filter((b) => top < mid(b)).length + blocks.slice(from + 1).filter((b) => bottom > mid(b)).length;
+    const room = block.offsetHeight + parseFloat(getComputedStyle(list).rowGap);
+    blocks.forEach((b, j) => {
+      const shift = b === block ? dy : j >= to && j < from ? room : j > from && j <= to ? -room : 0;
+      b.style.transform = shift ? `translateY(${shift}px)` : "";
+    });
+  };
+  const end = (drop) => {
+    cancelAnimationFrame(frame);
+    listeners.abort();
+    if (!block.isConnected) return;
+    const droppedAt = block.getBoundingClientRect().top;
+    if (drop && to !== from) {
+      const entries = di == null ? ui.pb.days : ui.pb.days[di].items;
+      entries.splice(to, 0, ...entries.splice(from, 1));
+      ui.pbPool = null; // open pickers are keyed by position
+    }
+    render();
+    if (!moved) return void (main.scrollTop = scrolledTo); // just a tap
+    // Days expand again: scroll so the dropped entry stays under the finger.
+    const placed = main.querySelectorAll(".pb-list")[listNo]?.children[drop ? to : from];
+    if (placed) main.scrollTop += placed.getBoundingClientRect().top - droppedAt;
+  };
+  const autoScroll = () => {
+    if (!block.isConnected) return end(false);
+    const r = main.getBoundingClientRect(), step = !moved ? 0 : y < r.top + 50 ? -8 : y > r.bottom - 50 ? 8 : 0;
+    if (step) { main.scrollTop += step; update(); }
+    frame = requestAnimationFrame(autoScroll);
+  };
+  const on = (type, fn) => addEventListener(type, (ev) => ev.pointerId === e.pointerId && fn(ev), { signal: listeners.signal });
+  on("pointermove", (ev) => {
+    y = ev.clientY;
+    moved ||= Math.abs(y - startY) > 4;
+    if (moved && block.isConnected) update();
+  });
+  on("pointerup", () => end(true));
+  on("pointercancel", () => end(false));
+  autoScroll();
+}
+/** "3-4x" → ["3", "4"]; a fixed count like "3x" has no maximum. */
+const setRange = (sets) => { const [min = "", max = ""] = String(sets).replace(/x$/i, "").split("-"); return [min.trim(), max.trim()]; };
+/** Two boxes because number keypads have no "-". */
+function setPbSets(di, k, box) {
+  const it = ui.pb.days[di].items[k];
+  it.sets = [...box.querySelectorAll("input")].map((x) => x.value.trim()).filter(Boolean).join("-");
+  // Re-rendering drops the keyboard focus, so only do it when the variation rows depend on the count.
+  if (it.mods || ui.pbPool === `m${di}-${k}`) render();
 }
 function exerciseOptions(selected) {
   const groups = PATTERNS.map((p) => [p, db.exercises.filter((e) => e.pattern === p)]).filter(([, l]) => l.length);
@@ -1409,28 +1557,52 @@ function renderProgramBuilder() {
   const pb = ui.pb;
   setTop(pb.id ? "Edit split" : "New split", `${pb.days.length} days`, `<button class="icon" onclick="ui.pb=null;render()">${ic("x")}</button>`);
   $("main").innerHTML = `
-    <label class="f">Split name<input value="${esc(pb.name)}" onchange="ui.pb.name=this.value"></label>
-    ${pb.days.map((d, di) => `<div class="card col">
-      <div class="row"><input value="${esc(d.name)}" onchange="ui.pb.days[${di}].name=this.value" style="font-weight:700">
-        ${pb.days.length > 1 ? `<button class="icon" onclick="ui.pb.days.splice(${di},1);render()">${ic("trash")}</button>` : ""}</div>
-      ${d.items.map((it, k) => `<div class="row">
-        <input class="sets-in" inputmode="numeric" value="${esc(String(it.sets).replace(/x$/i, ""))}" onchange="ui.pb.days[${di}].items[${k}].sets=this.value;render()" title="Sets">
+    <label class="f pb-name">Split name<input value="${esc(pb.name)}" onchange="ui.pb.name=this.value"></label>
+    <div class="col pb-list pb-days">${pb.days.map((d, di) => `<div class="card col pb-drag">
+      <div class="row">${pb.days.length > 1 ? dragHandle("Drag to reorder day") : ""}<input value="${esc(d.name)}" onchange="ui.pb.days[${di}].name=this.value" style="font-weight:700">
+        ${pb.days.length > 1 ? `<button class="icon" onclick="ui.pb.days.splice(${di},1);ui.pbPool=null;render()">${ic("trash")}</button>` : ""}</div>
+      <div class="col pb-body"><div class="col pb-list">${d.items.map((it, k) => `<div class="col pb-drag"><div class="row">
+        ${dragHandle("Drag to reorder exercise", `, ${di}`)}
+        <div class="sets-range">${setRange(it.sets).map((v, part) => `${part ? '<span class="muted">–</span>' : ""}<input inputmode="numeric" value="${esc(v)}" ${part ? 'placeholder="max" aria-label="Maximum sets (optional)"' : 'aria-label="Sets"'} onchange="setPbSets(${di},${k},this.parentElement)">`).join("")}</div>
         <span class="muted">×</span>
-        <select onchange="setPbLabel(${di},${k},this.value)">${exerciseOptions(it.label)}</select>
-        <button class="icon" onclick="ui.pb.days[${di}].items.splice(${k},1);render()">${ic("x")}</button></div>${SLOTS[it.label] ? poolPicker(it, di, k) : modPicker(it, di, k)}`).join("")}
+        ${altsOf(it.label).length > 1 ? `<div class="grow opt-list">${altsOf(it.label).map((name, a) =>
+          `<button class="fchip sel" title="Remove" onclick="removeAlt(${di},${k},${a})">${esc(name)} ${ic("x")}</button>`).join("")}</div>`
+          : `<select onchange="setPbLabel(${di},${k},this.value)">${exerciseOptions(it.label)}</select>`}
+        <button class="icon" onclick="ui.pb.days[${di}].items.splice(${k},1);ui.pbPool=null;render()">${ic("x")}</button></div>${SLOTS[it.label] ? poolPicker(it, di, k) : exerciseExtras(it, di, k)}</div>`).join("")}</div>
       <button class="btn-t" onclick="ui.pb.days[${di}].items.push({sets:'3',label:'Leg isolation'});render()">${ic("plus")} Exercise</button>
-    </div>`).join("")}
+    </div></div>`).join("")}</div>
     <button class="btn-o" style="text-align:center" onclick="ui.pb.days.push({name:'Day ${pb.days.length + 1}',items:[]});render()">${ic("plus")} Add day</button>
     <label class="chk-item"><input type="checkbox" ${pb.makeCurrent ? "checked" : ""} onchange="ui.pb.makeCurrent=this.checked"> Set as current split</label>
     <button class="btn" onclick="saveProgram()">Save split</button>`;
 }
 function setPbLabel(di, k, label) { const it = ui.pb.days[di].items[k]; it.label = label; delete it.pool; delete it.mods; render(); }
-/** Under an exercise with variations: which variation each set uses (combine freely; none = standard). */
-function modPicker(it, di, k) {
-  const vars = variationsOf(it.label);
-  if (!vars.length) return "";
-  const key = `m${di}-${k}`, open = ui.pbPool === key;
-  return `<button class="btn-t sm pool-btn" onclick="ui.pbPool=${open ? "null" : q(key)};render()">Variations · ${esc(itemModsText(it) || "standard")} ${chev(open)}</button>
+function setAlts(it, names) {
+  it.label = names.join(" / ");
+  delete it.pool; delete it.mods;
+  if (names.length < 2) delete it.superset;
+}
+function removeAlt(di, k, a) {
+  const it = ui.pb.days[di].items[k];
+  setAlts(it, altsOf(it.label).filter((_, x) => x !== a));
+  render();
+}
+function setSuperset(di, k, on) {
+  const it = ui.pb.days[di].items[k];
+  if (on) it.superset = true; else delete it.superset;
+  render();
+}
+/**
+ * Under a row of specific exercises: add another one; with several, choose one on the day or superset them.
+ * A single exercise with variations also picks which variation each set uses (combine freely; none = standard).
+ */
+function exerciseExtras(it, di, k) {
+  const several = altsOf(it.label).length > 1, vars = variationsOf(it.label);
+  const key = `m${di}-${k}`, open = vars.length > 0 && ui.pbPool === key;
+  return `<div class="row wrap pool-btn">
+      ${several ? `<div class="seg">${[[false, "Choose one"], [true, "Superset"]].map(([on, l]) =>
+        `<button class="${!!it.superset === on ? "sel" : ""}" onclick="setSuperset(${di},${k},${on})">${l}</button>`).join("")}</div>` : ""}
+      ${vars.length ? `<button class="btn-t sm" onclick="ui.pbPool=${open ? "null" : q(key)};render()">Variations · ${esc(itemModsText(it) || "standard")} ${chev(open)}</button>` : ""}
+      <button class="btn-t sm" onclick="openPicker({ mode: 'alt', di: ${di}, k: ${k} })">${ic("plus")} ${several ? "Add" : "Alternative / superset"}</button></div>
     ${open ? `<div class="pool col">${Array.from({ length: setCount(it.sets) }, (_, j) => `<div class="row wrap" style="gap:6px"><span class="muted" style="width:44px">Set ${j + 1}</span>
       ${vars.map((v) => `<button class="fchip ${it.mods?.[j]?.includes(v) ? "sel" : ""}" onclick="togglePbMod(${di},${k},${j},${q(v)})">${esc(v)}</button>`).join("")}</div>`).join("")}
       <div class="muted">Used when no cycle plans this exercise. Variation sets don't count towards standard PRs.</div></div>` : ""}`;
@@ -1464,13 +1636,21 @@ function saveProgram() {
   const pb = ui.pb;
   if (!pb.name.trim()) return alert("Give the split a name.");
   if (!pb.days.length || pb.days.some((d) => !d.items.length)) return alert("Every day needs at least one exercise.");
-  const data = { name: pb.name.trim(), days: pb.days };
+  const data = { name: pb.name.trim(), days: pb.days.map(({ from, ...d }) => d) };
   let id = pb.id;
   if (id) {
+    // This week's progress and the workout in progress point at days by position: follow each day to its new one.
+    const moved = (i) => pb.days.findIndex((d) => d.from === i);
+    const w = db.workout?.programId === id ? db.workout : null;
+    if (w && moved(w.dayIdx) < 0) return alert("Finish or discard the workout in progress before deleting its day.");
+    const remap = (list) => list.flatMap((x) => (x.programId !== id ? [x] : moved(x.dayIdx) < 0 ? [] : [{ ...x, dayIdx: moved(x.dayIdx) }]));
+    db.dayLog = remap(db.dayLog);
+    db.skippedDays = remap(db.skippedDays);
+    if (db.weekOrder?.programId === id) db.weekOrder.order = db.weekOrder.order.map(moved).filter((i) => i >= 0);
+    if (w) w.dayIdx = moved(w.dayIdx);
     Object.assign(program(id), data);
-    db.skippedDays = db.skippedDays.filter((s) => s.programId !== id || s.dayIdx < data.days.length);
   }
-  else { id = nextId(); db.programs.push({ id, notes: "", ...data }); }
+  else { id = nextId(); db.programs.push({ id, notes: pb.notes ?? "", ...data }); }
   if (pb.makeCurrent) db.currentProgramId = id;
   ui.pb = null; save(); toast("Split saved");
 }
@@ -2404,7 +2584,7 @@ function renderModal() {
   if (m.type === "calc") return renderCalc(m, scrim);
   if (m.type === "addEx") {
     $("modal").innerHTML = `${scrim}<div class="dialog">
-      <div class="row"><h2 class="grow">${m.target.mode === "add" ? "Add exercise" : "Choose any exercise"}</h2><button class="icon" onclick="ui.modal=null;render()">${ic("x")}</button></div>
+      <div class="row"><h2 class="grow">${{ add: "Add exercise", alt: "Add another exercise" }[m.target.mode] ?? "Choose any exercise"}</h2><button class="icon" onclick="ui.modal=null;render()">${ic("x")}</button></div>
       <input id="addex-q" placeholder="Search name, muscle, pattern…" value="${esc(m.q)}" oninput="ui.modal.q=this.value;addExerciseList()">
       <div id="addex-list" class="col" style="gap:6px"></div></div>`;
     addExerciseList();

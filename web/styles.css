@@ -179,8 +179,17 @@ table.hist.fit { font-size: 12px; }
 table.hist.fit td, table.hist.fit th { padding: 5px 3px; }
 .bw-row { padding: 8px 14px; }
 .bw-row input { width: 90px; text-align: center; font-family: Consolas, monospace; font-weight: 700; }
-.pool { display: flex; flex-wrap: wrap; gap: 6px; padding: 2px 0 6px 64px; }
-.pool-btn { margin-left: 64px; align-self: flex-start; }
+.pool { display: flex; flex-wrap: wrap; gap: 6px; padding: 2px 0 6px 36px; }
+.pool-btn { margin-left: 36px; align-self: flex-start; }
+.pool-btn .seg button { padding: 4px 10px; font-size: 12px; white-space: nowrap; }
+.drag { flex-shrink: 0; width: 28px; height: 42px; display: flex; align-items: center; justify-content: center; background: none; border: 0; color: var(--t2); font-size: 18px; cursor: grab; touch-action: none; user-select: none; }
+.sets-range { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
+.sets-range input { width: 38px; padding-left: 2px; padding-right: 2px; text-align: center; }
+label.f.pb-name { flex: none; }
+.pb-days { gap: 12px; }
+.pb-days.sorting .pb-body { display: none; }
+.sorting > .pb-drag:not(.dragging) { transition: transform .15s; }
+.sorting > .dragging { position: relative; z-index: 2; background: var(--sh); border-radius: 10px; box-shadow: 0 8px 24px rgba(0,0,0,.6); }
 tr.blk-row td { color: var(--t2); font-weight: 600; padding-top: 8px; }
 /* Variations (paused, pin, band, …) on sets and split items */
 .mods { font-size: 11px; color: var(--t2); font-weight: 400; font-family: inherit; }
